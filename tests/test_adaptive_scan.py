@@ -79,7 +79,16 @@ def test_changed_directory_cannot_silently_resume_cursor(tmp_path):
     for i in range(20):
         (root / f'file-{i}').write_text('x')
     source = scan_workspace(root, ScanControl(max_entries=12))
-    (root / 'new-file').write_text('changes directory stamp')
+    before_stamp = source['discovery_frontier'][0]['stamp']
+    deadline = time.monotonic() + 0.5
+    while True:
+        (root / 'new-file').write_text('changes directory stamp')
+        info = root.stat()
+        if [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns] != before_stamp:
+            break
+        assert time.monotonic() < deadline
+        (root / 'new-file').unlink()
+        time.sleep(0.02)
     with pytest.raises(EvidenceError, match='目录已变化'):
         scan_workspace(root, ScanControl(max_entries=12), seed=source)
 

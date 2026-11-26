@@ -37,14 +37,15 @@ class BuildRegistry:
         self.database = str(database)
         Path(database).parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as conn:
+            conn.execute('PRAGMA journal_mode=WAL')
             conn.execute("CREATE TABLE IF NOT EXISTS owned_builds (id TEXT PRIMARY KEY, project TEXT NOT NULL, "
                          "target TEXT NOT NULL, target_key TEXT UNIQUE NOT NULL, status TEXT NOT NULL, "
                          "receipt TEXT, digest TEXT, updated REAL NOT NULL)")
 
     @contextmanager
     def connection(self):
-        conn = sqlite3.connect(self.database, timeout=10)
-        conn.execute('PRAGMA journal_mode=WAL')
+        conn = sqlite3.connect(self.database, timeout=20)
+        conn.execute('PRAGMA synchronous=NORMAL')
         try:
             with conn:
                 yield conn

@@ -33,6 +33,7 @@ class WorkspaceService:
         from app.workspace.builds import BuildRegistry
         self.build_registry = BuildRegistry(self.db_path)
         with self.connection() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("CREATE TABLE IF NOT EXISTS documents (id TEXT PRIMARY KEY, kind TEXT NOT NULL, data TEXT NOT NULL)")
             # A previous process may have stopped between OS mutation and its receipt.
             for row in conn.execute("SELECT id, data FROM documents WHERE kind='plan'").fetchall():
@@ -60,8 +61,8 @@ class WorkspaceService:
 
     @contextmanager
     def connection(self):
-        conn = sqlite3.connect(self.db_path, timeout=10)
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn = sqlite3.connect(self.db_path, timeout=20)
+        conn.execute("PRAGMA synchronous=NORMAL")
         try:
             with conn:
                 yield conn

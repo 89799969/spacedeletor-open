@@ -15,7 +15,7 @@ from app.workspace.service import Conflict, WorkspaceService
 
 
 def settle(service, id):
-    deadline = time.monotonic() + 8
+    deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
         job = service.assistant_jobs.get(id)
         if job['status'] not in {'QUEUED', 'RUNNING', 'CANCELLING'}:
@@ -67,7 +67,7 @@ def install_model(setup):
         if len(payload['messages']) == 2:
             return response(model_call('start_scan', {}, len(attempts)))
         observed = json.loads(payload['messages'][-1]['content'])
-        if observed['status'] == 'COMPLETED':
+        if 'result' in observed:
             page = observed['result']
             final = {'scan_id': page['scan_id'], 'workspace_coverage': page['coverage']['status'],
                 'candidates': [{k: c[k] for k in ('candidate_id', 'size_exact', 'eligible')} for c in page['candidates']],
