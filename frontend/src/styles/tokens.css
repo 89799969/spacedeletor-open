@@ -1,0 +1,229 @@
+:root {
+  --bg-canvas: #f7f8fa;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f9fafb;
+  --bg-hover: #f3f4f6;
+  --bg-selected: #eff6ff;
+
+  --border-light: #f3f4f6;
+  --border-default: #e5e7eb;
+  --border-strong: #d1d5db;
+
+  --text-primary: #111827;
+  --text-secondary: #4b5563;
+  --text-muted: #6b7280;
+  --text-faint: #9ca3af;
+
+  --accent-primary: #0f172a;
+  --accent-primary-hover: #1e293b;
+  --accent-blue: #2563eb;
+  --accent-blue-soft: #eff6ff;
+  --accent-blue-border: #bfdbfe;
+
+  --tone-emerald-bg: #ecfdf5;
+  --tone-emerald-text: #047857;
+  --tone-emerald-border: #a7f3d0;
+
+  --tone-amber-bg: #fffbeb;
+  --tone-amber-text: #b45309;
+  --tone-amber-border: #fde68a;
+
+  --tone-rose-bg: #fef2f2;
+  --tone-rose-text: #b91c1c;
+  --tone-rose-border: #fecaca;
+
+  --tone-blue-bg: #eff6ff;
+  --tone-blue-text: #1d4ed8;
+  --tone-blue-border: #bfdbfe;
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 10px;
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-float: 0 12px 32px -8px rgba(15, 23, 42, 0.25), 0 0 0 1px rgba(15, 23, 42, 0.08);
+  --shadow-dialog: 0 20px 44px -12px rgba(15, 23, 42, 0.22), 0 0 0 1px rgba(15, 23, 42, 0.06);
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+button,
+input,
+select {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.52;
+}
+
+.mono {
+  font-family: var(--font-mono);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Slim scrollbars matching desktop utility aesthetic */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #d1d5db;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #9ca3af;
+}
+
+/* Shared compact button & pill primitives */
+.sd-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  white-space: nowrap;
+}
+
+.sd-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.sd-btn-primary {
+  background: var(--accent-primary);
+  border-color: var(--accent-primary);
+  color: #ffffff;
+}
+
+.sd-btn-primary:hover:not(:disabled) {
+  background: var(--accent-primary-hover);
+  border-color: var(--accent-primary-hover);
+}
+
+.sd-btn-danger {
+  background: #ffffff;
+  border-color: var(--tone-rose-border);
+  color: var(--tone-rose-text);
+}
+
+.sd-btn-danger:hover:not(:disabled) {
+  background: var(--tone-rose-bg);
+}
+
+.sd-btn-danger-solid {
+  background: #dc2626;
+  border-color: #dc2626;
+  color: #ffffff;
+}
+
+.sd-btn-danger-solid:hover:not(:disabled) {
+  background: #b91c1c;
+  border-color: #b91c1c;
+}
+
+.sd-btn-sm {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+.sd-btn-lg {
+  height: 32px;
+  padding: 0 14px;
+  font-size: 12px;
+}
+
+.sd-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.45;
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.sd-badge.tone-amber {
+  background: var(--tone-amber-bg);
+  color: var(--tone-amber-text);
+  border-color: var(--tone-amber-border);
+}
+
+.sd-badge.tone-blue {
+  background: var(--tone-blue-bg);
+  color: var(--tone-blue-text);
+  border-color: var(--tone-blue-border);
+}
+
+.sd-badge.tone-emerald {
+  background: var(--tone-emerald-bg);
+  color: var(--tone-emerald-text);
+  border-color: var(--tone-emerald-border);
+}
+
+.sd-badge.tone-rose {
+  background: var(--tone-rose-bg);
+  color: var(--tone-rose-text);
+  border-color: var(--tone-rose-border);
+}
+
+.sd-badge.tone-slate {
+  background: #f1f5f9;
+  color: #334155;
+  border-color: #cbd5e1;
+}
+
+.sd-badge.tone-muted,
+.sd-badge.tone-neutral {
+  background: #f3f4f6;
+  color: var(--text-muted);
+  border-color: var(--border-default);
+}

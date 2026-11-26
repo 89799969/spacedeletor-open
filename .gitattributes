@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.png binary
+*.ico binary
+*.zip binary
+# Preserve generated pytest tracebacks verbatim, including trailing whitespace.
+reports/*.xml -whitespace

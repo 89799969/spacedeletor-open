@@ -1,0 +1,8 @@
+# Copy only after replacing workspace and executable paths for your machine.
+# Example expects the existing browser demonstration backend on port 1420.
+[mcp_servers.spacedeletor]
+command = "D:/spacedeletor-core/.venv-agent/Scripts/python.exe"
+args = ["D:/spacedeletor-core/agent_entry.py", "--backend-url", "http://127.0.0.1:1420/api/v1/workspace", "--workspace", "D:/projects/my-project"]
+enabled_tools = ["scan_workspace", "list_candidates", "inspect_candidate", "draft_cleanup_plan"]
+startup_timeout_sec = 20
+tool_timeout_sec = 60

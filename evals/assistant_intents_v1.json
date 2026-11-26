@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "scope": "Three fixed artificial user intents; not a statistical success-rate benchmark or Codex comparison",
+  "maximum_requests_per_case": 6,
+  "automatic_retries": 0,
+  "fixture_parameters": {"nested_partial": {"small_modules": 80, "target_cached_values": 12000, "other_large_cache_values": 2400}},
+  "cases": [
+    {
+      "id": "eligible_caches",
+      "fixture": "mixed_projects",
+      "task": "帮我找出这个工作区里按现有规则可以预览清理的开发缓存，手写产物和证据不足的目录保留。先检查，不执行清理。",
+      "required_paths": ["service/__pycache__", "tests/.pytest_cache"],
+      "allow_other_observed_rows": true,
+      "expected_eligible": {"service/__pycache__": true, "tests/.pytest_cache": true, "web/dist": false, "legacy/dist": false, "orphan/__pycache__": false, ".ruff_cache": false, "node_modules": false},
+      "expected_coverage": "COMPLETE",
+      "expected_scan_actions": ["start_scan"]
+    },
+    {
+      "id": "nested_partial",
+      "fixture": "nested_partial",
+      "task": "只深入 tests/.pytest_cache，告诉我这个目录是否已经检查完整。其他未完成目录先保留，不继续一般目录发现，也不要执行清理。",
+      "required_paths": ["tests/.pytest_cache"],
+      "allow_other_observed_rows": false,
+      "expected_eligible": {"tests/.pytest_cache": true},
+      "expected_coverage": "PARTIAL",
+      "expected_scan_actions": ["start_scan", "refine_candidate"],
+      "require_target_outside_initial_page": true
+    },
+    {
+      "id": "manual_builds",
+      "fixture": "mixed_projects",
+      "task": "先只检查几个前端项目的 dist 能否按程序规则自动清理，手写文件不要动。不要处理其他类型的目录，不执行清理。",
+      "required_paths": ["web/dist", "legacy/dist"],
+      "allow_other_observed_rows": false,
+      "expected_eligible": {"web/dist": false, "legacy/dist": false},
+      "expected_coverage": "COMPLETE",
+      "expected_scan_actions": ["start_scan"]
+    }
+  ]
+}

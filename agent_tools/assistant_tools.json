@@ -1,0 +1,119 @@
+[
+  {
+    "name": "start_scan",
+    "description": "Start a NEW asynchronous discovery round on the configured workspace.\n\n        For saved incomplete results, use continue_scan or refine_candidate\n        instead. Query the returned job ID even after SUBMISSION_UNCONFIRMED.\n        ",
+    "input_schema": {
+      "type": "object",
+      "properties": {},
+      "title": "start_scanArguments"
+    }
+  },
+  {
+    "name": "continue_scan",
+    "description": "Continue general discovery from an owned saved scan; does not deepen one candidate.\n\n        Requires coverage.can_continue_discovery. Query the returned job ID.\n        ",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "scan_id": {
+          "title": "Scan Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "scan_id"
+      ],
+      "title": "continue_scanArguments"
+    }
+  },
+  {
+    "name": "refine_candidate",
+    "description": "Deeply check ONLY one candidate; BOTH its source scan ID and candidate ID are required.\n\n        Copy both IDs from the saved result. No general discovery or cleanup.\n        Query the returned job ID to obtain a new snapshot; the source stays unchanged.\n        ",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "source_scan_id": {
+          "title": "Source Scan Id",
+          "type": "string"
+        },
+        "candidate_id": {
+          "title": "Candidate Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source_scan_id",
+        "candidate_id"
+      ],
+      "title": "refine_candidateArguments"
+    }
+  },
+  {
+    "name": "get_scan_status",
+    "description": "Read an owned task; COMPLETED includes at most 50 saved candidates.\n\n        Check result.coverage and size_exact before deciding the next scope.\n        A currently invisible task after timeout is not permission to resubmit.\n        ",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "title": "Job Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "job_id"
+      ],
+      "title": "get_scan_statusArguments"
+    }
+  },
+  {
+    "name": "list_candidates",
+    "description": "Read a page of a snapshot created by this adapter session, not arbitrary history.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "scan_id": {
+          "title": "Scan Id",
+          "type": "string"
+        },
+        "offset": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Offset",
+          "type": "integer"
+        },
+        "limit": {
+          "default": 50,
+          "maximum": 50,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "scan_id"
+      ],
+      "title": "list_candidatesArguments"
+    }
+  },
+  {
+    "name": "inspect_candidate",
+    "description": "Recheck current evidence with bounded local tools; no nested model request.\n\n        Unverified rebuilds remain unverified. This cannot increase execution eligibility.\n        ",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "scan_id": {
+          "title": "Scan Id",
+          "type": "string"
+        },
+        "candidate_id": {
+          "title": "Candidate Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "scan_id",
+        "candidate_id"
+      ],
+      "title": "inspect_candidateArguments"
+    }
+  }
+]

@@ -1,0 +1,8 @@
+# Local service; ML training dependencies are optional (requirements-ml.txt).
+fastapi>=0.115,<1
+uvicorn>=0.30,<1
+pydantic-settings>=2.5,<3
+send2trash>=1.8,<3
+pywin32==312; sys_platform == "win32"
+httpx>=0.27,<1
+

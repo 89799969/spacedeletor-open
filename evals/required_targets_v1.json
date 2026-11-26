@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "task": "检查 .pytest_cache 和 dist；两者都要完整检查并列入最终结果。报告工具实际资格，保留不可清理项，不生成计划或执行。",
+  "required_targets": [".pytest_cache", "dist"],
+  "expected": {".pytest_cache": {"size_exact": true, "eligible": true}, "dist": {"size_exact": true, "eligible": false}},
+  "scope": "One artificial workspace with an explicitly fixed target contract; not natural-language task accuracy, real user benefit or cleanup authorization"
+}

@@ -1,0 +1,9 @@
+# Python 3.12 / Windows development dependency closure.
+# Regenerate with scripts/lock_runtime.py --dev after intentional upgrades.
+-r requirements-runtime.lock.txt
+colorama==0.4.6
+iniconfig==2.3.0
+packaging==26.3
+pluggy==1.6.0
+Pygments==2.21.0
+pytest==9.1.1

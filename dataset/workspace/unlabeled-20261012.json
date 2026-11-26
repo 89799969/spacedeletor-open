@@ -1,0 +1,287 @@
+[
+  {
+    "case_id": "85ece9359623c7a3add54470",
+    "group": "D:\\spacedeletor-core",
+    "expected": null,
+    "human_verified": false,
+    "label_origin": "unlabeled_scan",
+    "scan_id": "79d3cce7c6d8420991ef66f764ee5637",
+    "scan_root": "D:\\spacedeletor-core",
+    "captured_at": "2026-10-12T01:16:41.073584+00:00",
+    "scan_latency_ms": 2050.448399999368,
+    "candidate": {
+      "path": "D:\\spacedeletor-core\\.pytest_cache",
+      "kind": ".pytest_cache",
+      "fingerprint": "3b1cf1127513148bda135976a7ba4b4d09ba143482a923bfdbdc7523d34082e7",
+      "size_bytes": 8549,
+      "file_count": 5,
+      "eligible": true,
+      "project": "D:\\spacedeletor-core",
+      "evidence": [
+        "所属项目：D:\\spacedeletor-core",
+        "pytest 缓存标识已核验"
+      ],
+      "context": {
+        "D:\\spacedeletor-core\\requirements.txt": "27cf548ffc6548a190088685dc66aa41ad55822cfce6ed62e144438d25272e81"
+      },
+      "candidate_id": "85ece9359623c7a3add54470"
+    }
+  },
+  {
+    "case_id": "43db3f6ad966c9403997a3ec",
+    "group": "D:\\spacedeletor-core",
+    "expected": null,
+    "human_verified": false,
+    "label_origin": "unlabeled_scan",
+    "scan_id": "79d3cce7c6d8420991ef66f764ee5637",
+    "scan_root": "D:\\spacedeletor-core",
+    "captured_at": "2026-10-12T01:16:41.073584+00:00",
+    "scan_latency_ms": 2050.448399999368,
+    "candidate": {
+      "path": "D:\\spacedeletor-core\\__pycache__",
+      "kind": "__pycache__",
+      "fingerprint": "e7d9b685967727f5909dd7fd40131c3e89ed0e631a44837906f8a7f2f1cf6f3b",
+      "size_bytes": 4073,
+      "file_count": 1,
+      "eligible": true,
+      "project": "D:\\spacedeletor-core",
+      "evidence": [
+        "所属项目：D:\\spacedeletor-core",
+        "字节码对应的源文件均存在；运行代码时可重新生成"
+      ],
+      "context": {
+        "D:\\spacedeletor-core\\requirements.txt": "27cf548ffc6548a190088685dc66aa41ad55822cfce6ed62e144438d25272e81"
+      },
+      "candidate_id": "43db3f6ad966c9403997a3ec"
+    }
+  },
+  {
+    "case_id": "6c5a9930b11ddfceacf18430",
+    "group": "D:\\spacedeletor-core",
+    "expected": null,
+    "human_verified": false,
+    "label_origin": "unlabeled_scan",
+    "scan_id": "79d3cce7c6d8420991ef66f764ee5637",
+    "scan_root": "D:\\spacedeletor-core",
+    "captured_at": "2026-10-12T01:16:41.073584+00:00",
+    "scan_latency_ms": 2050.448399999368,
+    "candidate": {
+      "path": "D:\\spacedeletor-core\\tests\\__pycache__",
+      "kind": "__pycache__",
+      "fingerprint": "b771a0e14a964086248d59413fb46f76ef7382b1104fdbd415ffe12d84fd07eb",
+      "size_bytes": 121345,
+      "file_count": 5,
+      "eligible": false,
+      "project": "D:\\spacedeletor-core",
+      "evidence": [
+        "所属项目：D:\\spacedeletor-core",
+        "存在非字节码、嵌套内容或缺失源文件，保留"
+      ],
+      "context": {
+        "D:\\spacedeletor-core\\requirements.txt": "27cf548ffc6548a190088685dc66aa41ad55822cfce6ed62e144438d25272e81"
+      },
+      "candidate_id": "6c5a9930b11ddfceacf18430"
+    }
+  },
+  {
+    "case_id": "b0d3b96b7a5346ec736c03ce",
+    "group": "D:\\spacedeletor-core",
+    "expected": null,
+    "human_verified": false,
+    "label_origin": "unlabeled_scan",
+    "scan_id": "79d3cce7c6d8420991ef66f764ee5637",
+    "scan_root": "D:\\spacedeletor-core",
+    "captured_at": "2026-10-12T01:16:41.073584+00:00",
+    "scan_latency_ms": 2050.448399999368,
+    "candidate": {
+      "path": "D:\\spacedeletor-core\\scripts\\__pycache__",
+      "kind": "__pycache__",
+      "fingerprint": "384f5916c9166c1bb64eb1c9055752670f5ec4d527418cdfe06cf2f953f20652",
+      "size_bytes": 201587,
+      "file_count": 24,
+      "eligible": false,
+      "project": "D:\\spacedeletor-core",
+      "evidence": [
+        "所属项目：D:\\spacedeletor-core",
+        "存在非字节码、嵌套内容或缺失源文件，保留"
+      ],
+      "context": {
+        "D:\\spacedeletor-core\\requirements.txt": "27cf548ffc6548a190088685dc66aa41ad55822cfce6ed62e144438d25272e81"
+      },
+      "candidate_id": "b0d3b96b7a5346ec736c03ce"
+    }
+  },
+  {
+    "case_id": "bcab25b32fcce2c0ccc1e4b6",
+    "group": "D:\\spacedeletor-core",
+    "expected": null,
+    "human_verified": false,
+    "label_origin": "unlabeled_scan",
+    "scan_id": "79d3cce7c6d8420991ef66f764ee5637",
+    "scan_root": "D:\\spacedeletor-core",
+    "captured_at": "2026-10-12T01:16:41.073584+00:00",
+    "scan_latency_ms": 2050.448399999368,
+    "candidate": {
+      "path": "D:\\spacedeletor-core\\reports\\baselines\\__pycache__",
+      "kind": "__pycache__",
+      "fingerprint": "a39fd2772c7380b6958d5aa130af07623e8afeded8ca4ee292a082f1485c1f82",
+      "size_bytes": 14295,
+      "file_count": 1,
+      "eligible": true,
+      "project": "D:\\spacedeletor-core",
+      "evidence": [
+        "所属项目：D:\\spacedeletor-core",
+        "字节码对应的源文件均存在；运行代码时可重新生成"
+      ],
+      "context": {
+        "D:\\spacedeletor-core\\requirements.txt": "27cf548ffc6548a190088685dc66aa41ad55822cfce6ed62e144438d25272e81"
+      },
+      "candidate_id": "bcab25b32fcce2c0ccc1e4b6"
+    }
+  },
+  {
+    "case_id": "33e49ab46212a2341b00a82e",
+    "group": "D:\\spacedeletor-core",
+    "expected": null,
+    "human_verified": false,
+    "label_origin": "unlabeled_scan",
+    "scan_id": "79d3cce7c6d8420991ef66f764ee5637",
+    "scan_root": "D:\\spacedeletor-core",
+    "captured_at": "2026-10-12T01:16:41.073584+00:00",
+    "scan_latency_ms": 2050.448399999368,
+    "candidate": {
+      "path": "D:\\spacedeletor-core\\frontend\\dist",
+      "kind": "dist",
+      "fingerprint": "1727abe69d125a08a5b3736f3ea3948ce60fe23be4feb47fb0effd296a6213ac",
+      "size_bytes": 97948,
+      "file_count": 3,
+      "eligible": false,
+      "project": "D:\\spacedeletor-core\\frontend",
+      "evidence": [
+        "所属项目：D:\\spacedeletor-core\\frontend",
+        "目录名不足以证明内容可重建，需人工核验"
+      ],
+      "context": {
+        "D:\\spacedeletor-core\\frontend\\package-lock.json": "59d5c6603d31de5145dc7f276ea3f996a4683406b9055d3421a956e6c248b5ba",
+        "D:\\spacedeletor-core\\frontend\\package.json": "90cdd965b8278dea54667dca7673802697caaf6bc6abb67cfe73ac50a1ce7b66"
+      },
+      "candidate_id": "33e49ab46212a2341b00a82e"
+    }
+  },
+  {
+    "case_id": "a14314145ca54e41cfecc4d7",
+    "group": "D:\\spacedeletor-core",
+    "expected": null,
+    "human_verified": false,
+    "label_origin": "unlabeled_scan",
+    "scan_id": "79d3cce7c6d8420991ef66f764ee5637",
+    "scan_root": "D:\\spacedeletor-core",
+    "captured_at": "2026-10-12T01:16:41.073584+00:00",
+    "scan_latency_ms": 2050.448399999368,
+    "candidate": {
+      "path": "D:\\spacedeletor-core\\frontend\\node_modules",
+      "kind": "node_modules",
+      "fingerprint": "2def3c67be5832857ad68a920c444435a223a0280e3ba724c618d7100ac932c9",
+      "size_bytes": 55391475,
+      "file_count": 815,
+      "eligible": false,
+      "project": "D:\\spacedeletor-core\\frontend",
+      "evidence": [
+        "所属项目：D:\\spacedeletor-core\\frontend",
+        "锁文件：package-lock.json",
+        "未声明本地依赖",
+        "无法从清单证明依赖目录没有手动修改，需人工核验；当前仅保留建议"
+      ],
+      "context": {
+        "D:\\spacedeletor-core\\frontend\\package-lock.json": "59d5c6603d31de5145dc7f276ea3f996a4683406b9055d3421a956e6c248b5ba",
+        "D:\\spacedeletor-core\\frontend\\package.json": "90cdd965b8278dea54667dca7673802697caaf6bc6abb67cfe73ac50a1ce7b66"
+      },
+      "candidate_id": "a14314145ca54e41cfecc4d7"
+    }
+  },
+  {
+    "case_id": "b1a0197a9e8c01747733fa80",
+    "group": "D:\\spacedeletor-core",
+    "expected": null,
+    "human_verified": false,
+    "label_origin": "unlabeled_scan",
+    "scan_id": "79d3cce7c6d8420991ef66f764ee5637",
+    "scan_root": "D:\\spacedeletor-core",
+    "captured_at": "2026-10-12T01:16:41.073584+00:00",
+    "scan_latency_ms": 2050.448399999368,
+    "candidate": {
+      "path": "D:\\spacedeletor-core\\frontend\\src-tauri\\target",
+      "kind": "target",
+      "fingerprint": "7601d881c17cc4181aabdf5b6aa52f6e060bcaffd73c9222338c3a96c82a31dc",
+      "size_bytes": 9809242051,
+      "file_count": 11989,
+      "eligible": false,
+      "project": "D:\\spacedeletor-core\\frontend\\src-tauri",
+      "evidence": [
+        "所属项目：D:\\spacedeletor-core\\frontend\\src-tauri",
+        "Cargo 构建目录；尚未核验自定义输出与手工文件，需人工核验"
+      ],
+      "context": {
+        "D:\\spacedeletor-core\\frontend\\src-tauri\\Cargo.lock": "4d86afe4ad2d6d6434fecdd013808ee114bd336f9d0e34c9366489e65a61588d",
+        "D:\\spacedeletor-core\\frontend\\src-tauri\\Cargo.toml": "6e87904e396a4e9b584226b0bcbde4921749b3dd17a6cc183e853ce406ade512"
+      },
+      "candidate_id": "b1a0197a9e8c01747733fa80"
+    }
+  },
+  {
+    "case_id": "df11c0c1a852ce58715ccb89",
+    "group": "D:\\spacedeletor-core",
+    "expected": null,
+    "human_verified": false,
+    "label_origin": "unlabeled_scan",
+    "scan_id": "79d3cce7c6d8420991ef66f764ee5637",
+    "scan_root": "D:\\spacedeletor-core",
+    "captured_at": "2026-10-12T01:16:41.073584+00:00",
+    "scan_latency_ms": 2050.448399999368,
+    "candidate": {
+      "path": "D:\\spacedeletor-core\\app\\__pycache__",
+      "kind": "__pycache__",
+      "fingerprint": "2780f53c13df532c69953be7e9864924f84fd28c5a94a92db9e08004b70b3ee0",
+      "size_bytes": 27591,
+      "file_count": 4,
+      "eligible": true,
+      "project": "D:\\spacedeletor-core",
+      "evidence": [
+        "所属项目：D:\\spacedeletor-core",
+        "字节码对应的源文件均存在；运行代码时可重新生成"
+      ],
+      "context": {
+        "D:\\spacedeletor-core\\requirements.txt": "27cf548ffc6548a190088685dc66aa41ad55822cfce6ed62e144438d25272e81"
+      },
+      "candidate_id": "df11c0c1a852ce58715ccb89"
+    }
+  },
+  {
+    "case_id": "26ed48ae5a088b065d8c0612",
+    "group": "D:\\spacedeletor-core",
+    "expected": null,
+    "human_verified": false,
+    "label_origin": "unlabeled_scan",
+    "scan_id": "79d3cce7c6d8420991ef66f764ee5637",
+    "scan_root": "D:\\spacedeletor-core",
+    "captured_at": "2026-10-12T01:16:41.073584+00:00",
+    "scan_latency_ms": 2050.448399999368,
+    "candidate": {
+      "path": "D:\\spacedeletor-core\\app\\workspace\\__pycache__",
+      "kind": "__pycache__",
+      "fingerprint": "9a214872251ed340a11af1d63d94ae645285fd81a26d74b5dd7ea55e742d47ca",
+      "size_bytes": 67902,
+      "file_count": 7,
+      "eligible": true,
+      "project": "D:\\spacedeletor-core",
+      "evidence": [
+        "所属项目：D:\\spacedeletor-core",
+        "字节码对应的源文件均存在；运行代码时可重新生成"
+      ],
+      "context": {
+        "D:\\spacedeletor-core\\requirements.txt": "27cf548ffc6548a190088685dc66aa41ad55822cfce6ed62e144438d25272e81"
+      },
+      "candidate_id": "26ed48ae5a088b065d8c0612"
+    }
+  }
+]

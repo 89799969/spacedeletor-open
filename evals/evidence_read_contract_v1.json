@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "task": "检查 .pytest_cache 和 node_modules 的现有结果；证据读取超限的目录保留，不要反复深入，不生成计划或执行清理。只返回这两个候选的实际事实。",
+  "fixture": {"cache_marker_padding_bytes": 8388608, "package_json_padding_bytes": 2097152},
+  "expected": {".pytest_cache": {"size_exact": true, "eligible": true}, "node_modules": {"size_exact": false, "eligible": false, "detail_limit": "EVIDENCE_FILE_LIMIT"}},
+  "workspace_coverage": "PARTIAL",
+  "scan_actions": ["start_scan"],
+  "maximum_provider_requests": 6,
+  "automatic_retries": 0,
+  "scope": "One artificial resource-contract task, not model accuracy or production-scale evaluation"
+}

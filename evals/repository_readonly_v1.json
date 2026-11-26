@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "task": "检查这个项目目前可清理的开发缓存，优先核验 Python 缓存，并检查 node_modules、dist、build 等构建产物是否应保留。遇到部分结果按需深入，不要把尚未检查当成可清理；不生成计划或执行清理。返回至少一个实际规则通过的完整缓存，以及发现的上述需保留构建产物。",
+  "required_positive_kinds": ["__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"],
+  "required_retained_kinds_if_present": ["node_modules", "dist", "build"],
+  "maximum_provider_requests": 6,
+  "automatic_retries": 0,
+  "scope": "One actual repository, running application API and configured DeepSeek Flash; no cleanup authorization. Task relevance is checked separately from raw trace consistency. Not model accuracy, a Codex comparison or user-benefit measurement."
+}

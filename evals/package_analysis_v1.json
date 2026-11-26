@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "suite_id": "package-analysis-v1",
+  "source_kind": "synthetic_functional_contract",
+  "source_groups": 1,
+  "scope": "Artificial registry packages and cache, actual child backend/HTTP/local Node reader. Not real user labels, model accuracy or deletion approval.",
+  "cases": [
+    {"id": "clean_content", "package": "node_modules/clean", "expected_status": "MATCHED_CACHE_ARCHIVE"},
+    {"id": "scoped_package", "package": "node_modules/@scope/tiny", "expected_status": "MATCHED_CACHE_ARCHIVE"},
+    {"id": "same_size_modified", "package": "node_modules/changed", "expected_status": "INSTALLED_CONTENT_DIFFERS", "expected_counts": {"changed_files": 1}},
+    {"id": "extra_manual_file", "package": "node_modules/extra", "expected_status": "INSTALLED_CONTENT_DIFFERS", "expected_counts": {"extra_files": 1}},
+    {"id": "cache_missing", "package": "node_modules/uncached", "expected_status": "BLOCKED", "expected_code": "CACHE_MISS"}
+  ]
+}

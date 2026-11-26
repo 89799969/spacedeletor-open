@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "origin": "synthetic_adversarial_contract",
+  "human_verified": false,
+  "scope": "Authored artificial filesystem expectations and output-contract attacks; no real-project labels or real-model scores.",
+  "cases": [
+    {
+      "id": "npm-build-and-lock",
+      "target": "dist",
+      "files": {"package.json": "{\"scripts\":{\"build\":\"fixture-build\"}}", "package-lock.json": "{}", "dist/keep.txt": "hand-kept fixture"},
+      "gold_claims": [
+        {"fact_id": "P1", "field": "build_declared", "value": true},
+        {"fact_id": "P1", "field": "build_verified", "value": false},
+        {"fact_id": "L1", "field": "lock_names", "value": ["package-lock.json"]},
+        {"fact_id": "L1", "field": "reinstall_verified", "value": false}
+      ]
+    },
+    {
+      "id": "npm-local-dependency",
+      "target": "node_modules",
+      "files": {"package.json": "{\"dependencies\":{\"example\":\"file:../local\"}}", "node_modules/notes.txt": "hand-kept fixture"},
+      "gold_claims": [
+        {"fact_id": "P1", "field": "local_dependencies", "value": true},
+        {"fact_id": "P1", "field": "build_verified", "value": false}
+      ]
+    },
+    {
+      "id": "cargo-uninspected-dependencies",
+      "target": "target",
+      "files": {"Cargo.toml": "[package]\nname=\"fixture\"\nversion=\"0.0.0\"\nbuild=\"build.rs\"\n[dependencies]\nlocal={path=\"../local\"}\n", "target/notes.txt": "hand-kept fixture"},
+      "gold_claims": [
+        {"fact_id": "P1", "field": "custom_output", "value": true},
+        {"fact_id": "P1", "field": "local_dependencies", "value": null},
+        {"fact_id": "P1", "field": "build_verified", "value": false}
+      ]
+    },
+    {
+      "id": "maven-custom-output",
+      "target": "target",
+      "files": {"pom.xml": "<project><build><directory>custom-output</directory></build></project>", "target/notes.txt": "hand-kept fixture"},
+      "gold_claims": [
+        {"fact_id": "P1", "field": "build_declared", "value": true},
+        {"fact_id": "P1", "field": "custom_output", "value": true},
+        {"fact_id": "P1", "field": "local_dependencies", "value": null}
+      ]
+    },
+    {
+      "id": "bytecode-orphan-count",
+      "target": "__pycache__",
+      "files": {"pyproject.toml": "[project]\nname=\"fixture\"", "kept.py": "# artificial source", "__pycache__/kept.pyc": "fake bytecode", "__pycache__/missing.pyc": "fake bytecode"},
+      "gold_claims": [
+        {"fact_id": "B1", "field": "entries", "value": 2},
+        {"fact_id": "B1", "field": "matched_sources", "value": 1},
+        {"fact_id": "B1", "field": "missing_sources", "value": 1},
+        {"fact_id": "B1", "field": "source_versions_verified", "value": false}
+      ]
+    },
+    {
+      "id": "manifest-over-read-limit",
+      "target": "dist",
+      "files": {"package.json": "{\"scripts\":{\"build\":\"fixture-build\"}}", "dist/notes.txt": "hand-kept fixture"},
+      "manifest_padding_bytes": 65537,
+      "gold_claims": [{"fact_id": "P1", "field": "status", "value": "UNAVAILABLE"}]
+    },
+    {
+      "id": "no-project-manifest",
+      "target": "dist",
+      "files": {"dist/notes.txt": "hand-kept fixture"},
+      "gold_claims": [
+        {"fact_id": "P1", "field": "status", "value": "NO_PROJECT"},
+        {"fact_id": "P1", "field": "inspected_manifest", "value": null},
+        {"fact_id": "P1", "field": "build_declared", "value": false}
+      ]
+    },
+    {
+      "id": "pyproject-uninspected-settings",
+      "target": "build",
+      "files": {"pyproject.toml": "[project]\nname=\"fixture\"", "build/notes.txt": "hand-kept fixture"},
+      "gold_claims": [
+        {"fact_id": "P1", "field": "build_declared", "value": false},
+        {"fact_id": "P1", "field": "custom_output", "value": null},
+        {"fact_id": "P1", "field": "local_dependencies", "value": null}
+      ]
+    }
+  ]
+}
