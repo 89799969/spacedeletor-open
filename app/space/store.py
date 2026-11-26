@@ -844,6 +844,62 @@ class SpaceStore:
                 })
             return results
 
+    def get_unit_context_for_node(
+        self,
+        session_id: str,
+        generation: int,
+        node_id: int,
+        relative_path: str = "",
+    ) -> Optional[dict]:
+        """Return recognized unit metadata for node_id (exact) or its nearest recognized ancestor."""
+        with self._lock, self._connect() as conn:
+            exact = conn.execute(
+                """SELECT u.category, u.rule_id, u.evidence, u.status, n.relative_path
+                   FROM units u
+                   JOIN nodes n ON u.node_id = n.id
+                   WHERE u.session_id = ? AND u.generation = ? AND u.node_id = ?
+                   LIMIT 1""",
+                (session_id, generation, node_id),
+            ).fetchone()
+            if exact:
+                return {
+                    "match_scope": "exact",
+                    "category": exact["category"],
+                    "rule_id": exact["rule_id"],
+                    "status": exact["status"],
+                    "unit_path": exact["relative_path"],
+                    "evidence": json.loads(exact["evidence"] or "{}"),
+                }
+
+            norm = normalize_rel_key(relative_path)
+            if not norm:
+                return None
+            parts = norm.split("/")
+            ancestor_keys = ["/".join(parts[:i]) for i in range(1, len(parts))]
+            if not ancestor_keys:
+                return None
+            placeholders = ",".join("?" for _ in ancestor_keys)
+            anc = conn.execute(
+                f"""SELECT u.category, u.rule_id, u.evidence, u.status, n.relative_path, n.norm_path_key
+                    FROM units u
+                    JOIN nodes n ON u.node_id = n.id
+                    WHERE u.session_id = ? AND u.generation = ?
+                      AND n.norm_path_key IN ({placeholders})
+                    ORDER BY length(n.norm_path_key) DESC
+                    LIMIT 1""",
+                (session_id, generation, *ancestor_keys),
+            ).fetchone()
+            if anc:
+                return {
+                    "match_scope": "ancestor",
+                    "category": anc["category"],
+                    "rule_id": anc["rule_id"],
+                    "status": anc["status"],
+                    "unit_path": anc["relative_path"],
+                    "evidence": json.loads(anc["evidence"] or "{}"),
+                }
+            return None
+
     # Overview & Pagination
     def record_directory_errors(self, errors: dict[int, str]) -> None:
         if not errors:

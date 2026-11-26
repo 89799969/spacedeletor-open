@@ -541,4 +541,61 @@ def test_large_zip_central_directory_budgeted_without_reading_payload(tmp_path):
         inspect_zip_central_directory(big_zip, big_zip.stat().st_size, reader, max_total_entries=1)
 
 
+def test_explain_passes_rich_context_and_persists_empty_unknowns(test_env):
+    """explain() forwards relative_path, top_children, recognized_unit, and project context,
+    normalizes #E1 refs, and AnalysisService preserves empty unknowns=[].
+    """
+    from app.space.recognizers import PurposeRecognizer
+
+    root, store, service = test_env
+    PurposeRecognizer(store).run_recognition("s_cu", 1, mode="semantic_boundary")
+
+    root_node = store.get_node_by_path("s_cu", 1, "")
+    nm_node = store.get_node_by_path("s_cu", 1, "node_modules")
+    assert root_node is not None and nm_node is not None
+
+    nm_detail = service.get_node_details("s_cu", nm_node.id)
+    assert nm_detail["recognized_unit"] is not None
+    assert nm_detail["recognized_unit"]["rule_id"] == "node_modules_dep"
+
+    captured_payloads = []
+
+    def capture_turn(messages):
+        user_payload = json.loads(messages[1]["content"])
+        captured_payloads.append(user_payload)
+        first_id = user_payload["valid_evidence_ids"][0]
+        return {
+            "choices": [{
+                "message": {
+                    "content": json.dumps({
+                        "summary": "这是前端工程 sample-project 的第三方依赖目录，装有 npm 下载的库文件。",
+                        "origin": "根据路径 node_modules 及上级 package.json、package-lock.json 识别。",
+                        "cleanup_impact": "移入回收站后该项目暂时无法运行，直到重新执行 npm install。",
+                        "recovery": "在项目根目录运行 npm ci 或 npm install 即可完整恢复。",
+                        "recommendation": "CONSIDER_CLEANUP",
+                        "unknowns": [],
+                        "evidence_refs": [f"#{first_id}"],
+                    }, ensure_ascii=False)
+                }
+            }],
+            "usage": {"total_tokens": 210},
+        }
+
+    run_res = service.analysis_service.run_explanation(
+        "s_cu", nm_node.id, question="这是什么软件产生的？", cloud_authorized=True, turn=capture_turn
+    )
+    assert run_res["status"] == "COMPLETED"
+    assert len(captured_payloads) == 1
+    sent = captured_payloads[0]
+    assert sent["relative_path"] == "node_modules"
+    assert sent["recognized_unit"]["rule_id"] == "node_modules_dep"
+    assert sent["project"]["name"] == "sample-project"
+    assert isinstance(sent["top_children"], list) and len(sent["top_children"]) >= 1
+
+    persisted_detail = service.get_node_details("s_cu", nm_node.id)
+    assert persisted_detail["unknowns"] == []
+    assert persisted_detail["evidence_refs"] == [nm_detail["facts"][0]["id"]]
+
+
+
 

@@ -83,7 +83,7 @@ class AnalysisService:
                     detail['recovery'] = persisted['recovery']
                 if persisted.get('recommendation'):
                     detail['recommendation'] = persisted['recommendation']
-                if persisted.get('unknowns'):
+                if 'unknowns' in persisted and isinstance(persisted['unknowns'], list):
                     detail['unknowns'] = persisted['unknowns']
                 if persisted.get('evidence_refs'):
                     detail['evidence_refs'] = persisted['evidence_refs']

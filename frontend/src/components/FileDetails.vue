@@ -192,8 +192,14 @@ const recovery = computed(() => effectiveDetails.value?.recovery || effectiveDet
 const recommendation = computed(() => effectiveDetails.value?.recommendation || effectiveDetails.value?.analysis_result?.recommendation || '');
 const historicalRecommendation = computed(() => effectiveDetails.value?.historical_recommendation || '');
 
-const briefSummary = computed(() => buildBriefText(summary.value, { maxSentences: 2, maxChars: 96 }));
-const briefImpact = computed(() => buildBriefText(cleanupImpact.value, { maxSentences: 1, maxChars: 72 }));
+const QUICK_QUESTIONS = [
+  '这是哪个软件产生的？',
+  '移入回收站有什么后果？',
+  '误删后能自动重建吗？',
+];
+
+const briefSummary = computed(() => buildBriefText(summary.value, { maxSentences: 2, maxChars: 140 }));
+const briefImpact = computed(() => buildBriefText(cleanupImpact.value, { maxSentences: 1, maxChars: 96 }));
 
 const recommendationMeta = computed(() => getRecommendationMeta(recommendation.value));
 const historicalRecommendationMeta = computed(() => {
@@ -253,6 +259,21 @@ const isSparseOrLowAlloc = computed(() => {
   return rawLogicalBytes.value >= 1048576 && rawAllocatedBytes.value * 4 < rawLogicalBytes.value;
 });
 
+const showAllocatedDiff = computed(() => {
+  if (rawLogicalBytes.value == null || rawAllocatedBytes.value == null) return false;
+  if (isSparseOrLowAlloc.value) return true;
+  if (rawLogicalBytes.value < 65536) return false;
+  return Math.abs(rawAllocatedBytes.value - rawLogicalBytes.value) > rawLogicalBytes.value * 0.12;
+});
+
+const displayModifiedTime = computed(() => {
+  const mtime = effectiveDetails.value?.mtime ?? props.node?.mtime;
+  if (typeof mtime === 'number' && mtime > 0) {
+    return formatDateTime(new Date(mtime * 1000).toISOString());
+  }
+  return effectiveDetails.value?.observed_at ? formatDateTime(effectiveDetails.value.observed_at) : '';
+});
+
 const kindMeta = computed(() => getNodeKindMeta(effectiveDetails.value?.kind || props.node?.kind));
 const categoryMeta = computed(() => {
   const cat = effectiveDetails.value?.category || props.node?.category;
@@ -301,13 +322,13 @@ const unconfirmedSummaryText = computed(() => {
   const uCount = unknowns.value.length;
   const wCount = warnings.value.length;
   if (uCount > 0 && wCount > 0) {
-    return `仍有 ${uCount} 项未确认事项及 ${wCount} 条提醒（请勿默认视作安全可删），详情可展开`;
+    return `仍有 ${uCount} 项未确认事项及 ${wCount} 条提醒，详情可展开查看`;
   }
   if (uCount > 0) {
-    return `仍有 ${uCount} 项未确认事项（请勿默认视作安全可删），详情可展开`;
+    return `仍有 ${uCount} 项未确认事项，清理前可展开查看`;
   }
   if (wCount > 0) {
-    return `有 ${wCount} 条待核对提醒，详情可展开`;
+    return `有 ${wCount} 条待核对提醒，详情可展开查看`;
   }
   return '';
 });
@@ -323,9 +344,21 @@ function handleDetailToggle(section, event) {
   }
 }
 
+function handleQuickQuestion(questionText) {
+  const q = String(questionText || '').trim();
+  if (!q || !props.cloudAuthorized || props.isAnalyzing) return;
+  detailOpen.value = true;
+  emit('request-analysis', {
+    nodeId: props.node.id,
+    question: q,
+    cloudMode: 'content',
+  });
+}
+
 function handleAskQuestion() {
   const q = customQuestion.value.trim();
   if (!q || !props.cloudAuthorized || props.isAnalyzing) return;
+  detailOpen.value = true;
   emit('request-analysis', {
     nodeId: props.node.id,
     question: q,
@@ -336,6 +369,7 @@ function handleAskQuestion() {
 
 function handleStartCloudAnalysis() {
   if (!props.cloudAuthorized || props.isAnalyzing) return;
+  detailOpen.value = true;
   emit('request-analysis', {
     nodeId: props.node.id,
     question: '',
@@ -369,8 +403,8 @@ function handleLocalRefresh() {
         </div>
         <p class="mono path-line" :title="node.relative_path || '/'">{{ node.relative_path || '/' }}</p>
         <div class="meta-line mono tabular-nums">
-          <span title="文件或目录的逻辑大小之和，不代表物理分配量">逻辑大小 {{ displaySize }}</span>
-          <template v-if="displayAllocatedSize">
+          <span title="文件或目录占用的逻辑空间">{{ displaySize }}</span>
+          <template v-if="showAllocatedDiff && displayAllocatedSize">
             <span>·</span>
             <span
               :class="{ 'alloc-sparse-hint': isSparseOrLowAlloc }"
@@ -383,9 +417,9 @@ function handleLocalRefresh() {
             <span>·</span>
             <span>{{ formatNumber(effectiveDetails.file_count) }} 文件</span>
           </template>
-          <template v-if="effectiveDetails?.observed_at">
+          <template v-if="displayModifiedTime">
             <span>·</span>
-            <span>{{ formatDateTime(effectiveDetails.observed_at) }}</span>
+            <span title="最后修改或观察时间">{{ displayModifiedTime }}</span>
           </template>
         </div>
       </div>
@@ -406,7 +440,12 @@ function handleLocalRefresh() {
       <!-- Brief Summary First -->
       <section class="detail-section summary-card" aria-label="简要总结">
         <div class="section-header">
-          <span class="section-title">简要总结</span>
+          <span class="summary-head-left">
+            <span class="section-title">简要总结</span>
+            <span v-if="cloudInfo?.status === 'COMPLETED' && !isStale" class="ai-updated-pill">
+              AI 解读
+            </span>
+          </span>
           <span
             v-if="effectiveDetails"
             class="sd-badge"
@@ -425,7 +464,7 @@ function handleLocalRefresh() {
           <div class="summary-item">
             <span class="summary-k">这是什么</span>
             <p v-if="briefSummary.text" class="prose-summary">{{ briefSummary.text }}</p>
-            <p v-else class="summary-empty">暂无用途摘要（依据当前观察尚无法概括），可展开事实与样本核对。</p>
+            <p v-else class="summary-empty">暂无用途摘要，可展开下方查看目录内容或使用 AI 解读。</p>
           </div>
 
           <div v-if="briefImpact.text" class="summary-item">
@@ -438,7 +477,7 @@ function handleLocalRefresh() {
           </div>
 
           <div v-if="briefSummary.truncated || briefImpact.truncated" class="summary-more-hint">
-            已优先展示简短摘要，原文见下方「详细说明」。
+            完整解读与恢复方式可展开下方「详细说明」。
           </div>
         </template>
       </section>
@@ -503,13 +542,13 @@ function handleLocalRefresh() {
         <span>
           {{
             savedDecision === 'keep_path'
-              ? '已写入当前会话持续保留策略（本页面暂不提供策略读取列表，刷新后请以策略生效为准）。'
-              : '已记录本次保留，已从待清理清单移出。'
+              ? '已设为持续保留路径，后续清理计划会自动跳过此对象。'
+              : '已标记为本次保留，并从待清理清单移出。'
           }}
         </span>
       </div>
 
-      <!-- Collapsible 1: Detailed Explanation -->
+      <!-- Collapsible 1: Detailed Explanation (deduplicated & plain Chinese) -->
       <details
         v-if="hasDetailedContent"
         class="detail-disclosure"
@@ -522,35 +561,41 @@ function handleLocalRefresh() {
             <span>详细说明</span>
           </span>
           <span class="disclosure-meta">
-            <template v-if="briefSummary.truncated || briefImpact.truncated">含完整原文</template>
-            <template v-else>来源 · 影响 · 恢复</template>
+            <template v-if="briefSummary.truncated || briefImpact.truncated">完整解读 · 恢复方式</template>
+            <template v-else>判断依据 · 恢复方式</template>
           </span>
         </summary>
 
         <div class="disclosure-body">
           <dl v-if="summary || origin || cleanupImpact || recovery" class="prose-kv">
-            <div v-if="summary" class="kv-row">
+            <div v-if="briefSummary.truncated && summary" class="kv-row">
               <dt>完整说明</dt>
               <dd class="prose-full-summary">{{ summary }}</dd>
             </div>
             <div v-if="origin" class="kv-row">
-              <dt>来源线索</dt>
+              <dt>判断依据</dt>
               <dd>{{ origin }}</dd>
             </div>
-            <div v-if="cleanupImpact" class="kv-row">
-              <dt>清理影响</dt>
+            <div v-if="briefImpact.truncated && cleanupImpact" class="kv-row">
+              <dt>详细影响</dt>
               <dd>{{ cleanupImpact }}</dd>
             </div>
             <div v-if="recovery" class="kv-row">
-              <dt>恢复前提</dt>
+              <dt>误删恢复方式</dt>
               <dd>{{ recovery }}</dd>
+            </div>
+            <div
+              v-if="!briefSummary.truncated && !briefImpact.truncated && !origin && !recovery"
+              class="kv-row"
+            >
+              <dd>上方简要总结已展示全部核心说明。</dd>
             </div>
           </dl>
 
           <div v-if="blockers.length > 0" class="callout callout-rose">
             <AppIcon name="shield" :size="13" class="callout-ico" />
             <div class="callout-body">
-              <div class="callout-title">保护限制详细理由</div>
+              <div class="callout-title">保护限制原因</div>
               <ul class="callout-list">
                 <li v-for="(b, bIdx) in blockers" :key="bIdx">{{ b }}</li>
               </ul>
@@ -562,7 +607,7 @@ function handleLocalRefresh() {
             <div class="callout-body">
               <div class="callout-title">历史解释已过期（待复核）</div>
               <div>
-                对象在上次分析后扫描代际或内容特征已发生变动，当前结论已自动降级。
+                对象在上次分析后内容或扫描版本已变化，建议重新生成解释。
                 <template v-if="historicalRecommendationMeta">
                   原历史建议为「{{ historicalRecommendationMeta.label }}」（已失效）。
                 </template>
@@ -577,23 +622,23 @@ function handleLocalRefresh() {
             </ul>
           </div>
 
-          <div v-if="evidenceRefs.length > 0" class="refs-row">
-            <span class="refs-lbl">引用依据</span>
-            <span v-for="refId in evidenceRefs" :key="refId" class="sd-badge tone-blue mono">
-              {{ refId }}
-            </span>
-          </div>
-
           <div v-if="unknowns.length > 0" class="unknowns-box">
-            <div class="unknowns-title">尚待核对与未知项（请勿默认视作安全可删）</div>
+            <div class="unknowns-title">清理前建议确认</div>
             <ul class="unknowns-list">
               <li v-for="(u, uIdx) in unknowns" :key="uIdx">{{ u }}</li>
             </ul>
           </div>
+
+          <div v-if="evidenceRefs.length > 0" class="refs-row">
+            <span class="refs-lbl">参考记录</span>
+            <span v-for="refId in evidenceRefs" :key="refId" class="sd-badge tone-neutral mono">
+              {{ refId }}
+            </span>
+          </div>
         </div>
       </details>
 
-      <!-- Collapsible 2: Observed Facts & Sample Previews -->
+      <!-- Collapsible 2: Directory Composition & Content Previews First, Raw Facts Second -->
       <details
         v-if="hasFactsOrSamples"
         class="detail-disclosure"
@@ -603,21 +648,69 @@ function handleLocalRefresh() {
         <summary class="disclosure-summary" :aria-expanded="factsOpen ? 'true' : 'false'">
           <span class="disclosure-left">
             <AppIcon :name="factsOpen ? 'chevron-down' : 'chevron-right'" :size="13" class="disclosure-chev" />
-            <span>观察事实与样本</span>
+            <span>目录构成与内容预览</span>
           </span>
           <span class="disclosure-meta tabular-nums">
-            <template v-if="facts.length > 0">{{ facts.length }} 条事实</template>
-            <template v-if="facts.length > 0 && sampleCount > 0"> · </template>
-            <template v-if="sampleCount > 0">{{ sampleCount }} 项样本</template>
+            <template v-if="sampleCount > 0">{{ sampleCount }} 项预览</template>
+            <template v-else-if="facts.length > 0">{{ facts.length }} 条记录</template>
           </span>
         </summary>
 
         <div class="disclosure-body">
+          <div v-if="sampleCount > 0" class="samples-section">
+            <div v-if="project" class="sample-block">
+              <div class="sample-head">所属工程信息</div>
+              <div class="manifest-grid">
+                <div v-if="project.name"><span class="m-lbl">名称：</span><span class="mono">{{ project.name }}</span></div>
+                <div v-if="project.description"><span class="m-lbl">描述：</span><span>{{ project.description }}</span></div>
+                <div v-if="project.scripts">
+                  <span class="m-lbl">常用脚本：</span>
+                  <span class="mono m-scripts">{{ Object.keys(project.scripts).join(', ') }}</span>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="children.length > 0" class="sample-block">
+              <div class="sample-head">占用最大的子项（前 {{ children.length }} 项）</div>
+              <div class="sample-tree mono">
+                <div v-for="(c, cIdx) in children" :key="cIdx" class="sample-row">
+                  <span class="sample-name" :title="c.name">
+                    <AppIcon :name="c.kind === 'dir' ? 'folder' : 'file'" :size="12" class="sample-ico" />
+                    <span>{{ c.name }}</span>
+                  </span>
+                  <span class="sample-size tabular-nums">{{ formatBytes(c.size_bytes) }}</span>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="archiveEntries.length > 0" class="sample-block">
+              <div class="sample-head">压缩包内文件清单（前 {{ archiveEntries.length }} 项）</div>
+              <div class="sample-tree mono">
+                <div v-for="(ae, aIdx) in archiveEntries" :key="aIdx" class="sample-row">
+                  <span class="sample-name" :title="ae.name">{{ ae.name }}</span>
+                  <span class="sample-size tabular-nums">{{ formatBytes(ae.size_bytes) }}</span>
+                </div>
+              </div>
+            </div>
+
+            <div v-for="(prev, pIdx) in previews" :key="pIdx" class="sample-block">
+              <div class="sample-head">
+                <span class="mono">{{ prev.name }}</span>
+                <span class="sample-scope">
+                  {{ prev.scope || '片段' }}
+                  <template v-if="prev.bytes_read != null"> · {{ formatBytes(prev.bytes_read) }}</template>
+                  <template v-if="prev.truncated"> · 仅取片段</template>
+                </span>
+              </div>
+              <pre class="code-sample mono">{{ prev.text }}</pre>
+            </div>
+          </div>
+
           <div v-if="facts.length > 0" class="facts-section">
             <div class="section-header">
-              <span class="section-title">观察事实</span>
+              <span class="section-title">本地检查记录</span>
               <span v-if="bytesRead != null" class="section-meta mono tabular-nums">
-                已读样本 {{ formatBytes(bytesRead) }}
+                读取 {{ formatBytes(bytesRead) }}
               </span>
             </div>
 
@@ -631,65 +724,6 @@ function handleLocalRefresh() {
                 <span class="fact-id mono">{{ fact.id }}</span>
                 <span class="fact-text">{{ fact.text }}</span>
               </div>
-            </div>
-
-            <div v-if="coverageLabel" class="facts-footer">
-              <span>{{ coverageLabel }}</span>
-              <span v-if="bytesRead != null" class="mono tabular-nums">· 本次受限读取 {{ formatBytes(bytesRead) }}</span>
-            </div>
-          </div>
-
-          <div v-if="sampleCount > 0" class="samples-section">
-            <div class="section-header">
-              <span class="section-title">样本预览</span>
-              <span class="section-meta">受限只读提取</span>
-            </div>
-
-            <div v-if="project" class="sample-block">
-              <div class="sample-head">项目工程清单</div>
-              <div class="manifest-grid">
-                <div v-if="project.name"><span class="m-lbl">名称：</span><span class="mono">{{ project.name }}</span></div>
-                <div v-if="project.description"><span class="m-lbl">描述：</span><span>{{ project.description }}</span></div>
-                <div v-if="project.scripts">
-                  <span class="m-lbl">脚本：</span>
-                  <span class="mono m-scripts">{{ Object.keys(project.scripts).join(', ') }}</span>
-                </div>
-              </div>
-            </div>
-
-            <div v-if="children.length > 0" class="sample-block">
-              <div class="sample-head">直接子项（前 {{ children.length }} 项）</div>
-              <div class="sample-tree mono">
-                <div v-for="(c, cIdx) in children" :key="cIdx" class="sample-row">
-                  <span class="sample-name" :title="c.name">
-                    <AppIcon :name="c.kind === 'dir' ? 'folder' : 'file'" :size="12" class="sample-ico" />
-                    <span>{{ c.name }}</span>
-                  </span>
-                  <span class="sample-size tabular-nums">{{ formatBytes(c.size_bytes) }}</span>
-                </div>
-              </div>
-            </div>
-
-            <div v-if="archiveEntries.length > 0" class="sample-block">
-              <div class="sample-head">压缩包目录条目（前 {{ archiveEntries.length }} 项）</div>
-              <div class="sample-tree mono">
-                <div v-for="(ae, aIdx) in archiveEntries" :key="aIdx" class="sample-row">
-                  <span class="sample-name" :title="ae.name">{{ ae.name }}</span>
-                  <span class="sample-size tabular-nums">{{ formatBytes(ae.size_bytes) }}</span>
-                </div>
-              </div>
-            </div>
-
-            <div v-for="(prev, pIdx) in previews" :key="pIdx" class="sample-block">
-              <div class="sample-head">
-                <span class="mono">{{ prev.name }}</span>
-                <span class="sample-scope">
-                  {{ prev.scope || '样本' }}
-                  <template v-if="prev.bytes_read != null"> · {{ formatBytes(prev.bytes_read) }}</template>
-                  <template v-if="prev.truncated"> · 已截断</template>
-                </span>
-              </div>
-              <pre class="code-sample mono">{{ prev.text }}</pre>
             </div>
           </div>
         </div>
@@ -713,35 +747,31 @@ function handleLocalRefresh() {
         </summary>
 
         <div class="disclosure-body ai-body">
-          <div class="ai-auth-row">
-            <span class="sd-badge" :class="cloudAuthorized ? 'tone-blue' : 'tone-muted'">
-              {{ cloudAuthorized ? '云端已授权' : '云端授权未开启' }}
-            </span>
+          <!-- Inline echo of AI result right inside the AI box so user sees it immediately -->
+          <div v-if="cloudInfo?.status === 'COMPLETED' && !isStale && summary" class="ai-result-card">
+            <div class="ai-result-text">{{ summary }}</div>
+            <div v-if="recovery" class="ai-result-sub">
+              <strong>恢复方式：</strong>{{ recovery }}
+            </div>
           </div>
 
           <div v-if="cloudInfo" class="cloud-meta-line">
-            <span>状态：{{ cloudStatusMeta?.label || cloudInfo.status }}</span>
-            <span v-if="cloudInfo.model">· 模型：<code class="mono">{{ cloudInfo.model }}</code></span>
-            <span>· Token：{{ cloudInfo.total_tokens != null ? formatNumber(cloudInfo.total_tokens) : '未返回' }}</span>
-            <span v-if="cloudInfo.http_status != null">· HTTP：{{ cloudInfo.http_status }}</span>
-            <span v-if="cloudInfo.latency_ms != null">· 耗时：{{ formatNumber(cloudInfo.latency_ms) }} ms</span>
+            <span v-if="cloudInfo.model">模型：<code class="mono">{{ cloudInfo.model }}</code> · </span>
+            <span>Token：{{ cloudInfo.total_tokens != null ? formatNumber(cloudInfo.total_tokens) : '未返回' }}</span>
             <div v-if="cloudInfo.error" class="cloud-err">{{ cloudInfo.error }}</div>
           </div>
 
           <template v-if="!cloudAuthorized">
-            <input
-              type="text"
-              disabled
-              placeholder="开启顶部或下方「云端理解」后可追问该对象用途..."
-              class="qa-input disabled"
-            />
+            <div class="ai-disabled-hint">
+              开启「云端理解」后，可将目录结构与只读片段发给大模型，用通俗语言解读文件归属与清理风险。
+            </div>
             <div class="ai-footer">
-              <span class="ai-privacy">仅本地规则与抽样 · 绝不外传文件</span>
+              <span class="ai-privacy">默认仅本地抽样 · 不上传原文件</span>
               <div class="ai-footer-btns">
                 <button type="button" class="sd-btn sd-btn-sm" :disabled="isAnalyzing" @click="handleLocalRefresh">
                   刷新本地分析
                 </button>
-                <button type="button" class="sd-btn sd-btn-sm" @click="$emit('enable-cloud')">
+                <button type="button" class="sd-btn sd-btn-primary sd-btn-sm" @click="$emit('enable-cloud')">
                   开启云端理解
                 </button>
               </div>
@@ -749,11 +779,26 @@ function handleLocalRefresh() {
           </template>
 
           <template v-else>
+            <div class="qa-chips" aria-label="快捷追问">
+              <span
+                v-for="preset in QUICK_QUESTIONS"
+                :key="preset"
+                role="button"
+                tabindex="0"
+                class="qa-chip"
+                :class="{ disabled: isAnalyzing }"
+                @click="handleQuickQuestion(preset)"
+                @keyup.enter="handleQuickQuestion(preset)"
+              >
+                {{ preset }}
+              </span>
+            </div>
+
             <div class="qa-row">
               <input
                 v-model="customQuestion"
                 type="text"
-                placeholder="针对该对象追问，如：删除后能否重新生成？"
+                placeholder="输入问题，例如：删了会影响软件打开吗？"
                 class="qa-input"
                 :disabled="isAnalyzing"
                 @keyup.enter="handleAskQuestion"
@@ -768,7 +813,7 @@ function handleLocalRefresh() {
               </button>
             </div>
             <div class="ai-footer">
-              <span class="ai-privacy">仅发送截断样本与结构，不含执行权</span>
+              <span class="ai-privacy">仅发送目录结构与截断片段，模型无删除权限</span>
               <button
                 type="button"
                 class="sd-btn sd-btn-sm"
@@ -787,10 +832,13 @@ function handleLocalRefresh() {
 
 <style scoped>
 .details-panel {
+  flex: 1 1 0%;
   display: flex;
   flex-direction: column;
   height: 100%;
+  max-height: 100%;
   min-height: 0;
+  overflow: hidden;
   background: var(--bg-surface);
 }
 
@@ -891,13 +939,17 @@ function handleLocalRefresh() {
 }
 
 .details-scroll {
-  flex: 1;
+  flex: 1 1 0%;
   min-height: 0;
   overflow-y: auto;
-  padding: 12px 14px 86px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding: 12px 14px 96px;
+  display: block;
+}
+
+.details-scroll > * + * {
+  margin-top: 10px;
 }
 
 .actions-row {
@@ -1259,11 +1311,27 @@ function handleLocalRefresh() {
   color: var(--text-faint);
 }
 
+.summary-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ai-updated-pill {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 0 5px;
+  border-radius: var(--radius-sm);
+  background: var(--tone-emerald-bg);
+  color: var(--tone-emerald-text);
+  border: 1px solid var(--tone-emerald-border);
+}
+
 .sample-tree {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  max-height: 150px;
+  gap: 4px;
+  max-height: 220px;
   overflow-y: auto;
   font-size: 11px;
 }
@@ -1319,7 +1387,7 @@ function handleLocalRefresh() {
   border-radius: var(--radius-sm);
   font-size: 11px;
   color: var(--text-primary);
-  max-height: 130px;
+  max-height: 220px;
   overflow-y: auto;
   white-space: pre-wrap;
   word-break: break-all;
@@ -1354,9 +1422,64 @@ function handleLocalRefresh() {
   border-bottom-right-radius: var(--radius-lg);
 }
 
-.ai-auth-row {
+.ai-result-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--tone-emerald-border);
+  border-radius: var(--radius-md);
+  padding: 8px 10px;
   display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ai-result-text {
+  font-size: 12px;
+  color: var(--text-primary);
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.ai-result-sub {
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.ai-disabled-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.qa-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.qa-chip {
+  display: inline-flex;
   align-items: center;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.qa-chip:hover:not(.disabled) {
+  background: var(--accent-blue-soft);
+  border-color: var(--accent-blue-border);
+  color: var(--tone-blue-text);
+}
+
+.qa-chip.disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .cloud-meta-line {

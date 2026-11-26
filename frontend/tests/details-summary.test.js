@@ -462,4 +462,51 @@ test('Explicit AI and primary action controls emit parent-compatible events only
     ['request-analysis', { nodeId: 42, question: '清理后会影响构建缓存吗？', cloudMode: 'content' }],
   ]);
   assert.equal(setupState.customQuestion.value, '', 'Question input must clear after submit');
+  assert.equal(setupState.detailOpen.value, true, 'Triggering cloud explanation auto-opens detailed view');
+});
+
+test('FileDetails enforces scrollable container CSS, deduplicates non-truncated prose, and supports quick-question chips', async () => {
+  const explorerCss = fs.readFileSync(path.resolve(__dirname, '../src/components/SpaceExplorer.vue'), 'utf8');
+  const detailsCss = fs.readFileSync(fileDetailsPath, 'utf8');
+  assert.match(explorerCss, /\.details-region\s*\{[^}]*height:\s*100%[^}]*overflow:\s*hidden/s);
+  assert.match(detailsCss, /\.details-panel\s*\{[^}]*height:\s*100%[^}]*overflow:\s*hidden/s);
+  assert.match(detailsCss, /\.details-scroll\s*\{[^}]*overflow-y:\s*auto[^}]*display:\s*block/s);
+
+  const shortSummary = '这是 pnpm 全局缓存目录，存放共享依赖包副本。';
+  const shortImpact = '清理后下次安装前端依赖需重新联网下载。';
+  const { setupState, events, renderHtml } = mountFileDetails({
+    node: { id: 88, name: 'pnpm-store', relative_path: 'pnpm-store', kind: 'dir', size_bytes: 10485760 },
+    nodeDetails: {
+      node_id: 88,
+      kind: 'dir',
+      size_bytes: 10485760,
+      allocated_bytes: 10485760,
+      summary: shortSummary,
+      origin: '识别到 pnpm-store/v3 结构',
+      cleanup_impact: shortImpact,
+      recovery: '后续执行 pnpm install 会自动重新下载',
+      recommendation: 'CONSIDER_CLEANUP',
+      unknowns: [],
+      warnings: [],
+      facts: [{ id: 'E1', text: '占用空间 10.00 MiB' }],
+      cloud: { status: 'COMPLETED', model: 'deepseek-flash', total_tokens: 180 },
+    },
+    cloudAuthorized: true,
+  });
+
+  const html = await renderHtml();
+  // Equal allocated_bytes does not clutter header with redundant 磁盘分配
+  assert.ok(!html.includes('磁盘分配'), 'Equal physical allocation should not repeat size in header');
+  // Non-truncated summary is not duplicated inside <dl class="prose-kv">
+  assert.ok(!html.includes('<dt>完整说明</dt>'), 'Short summary already shown in brief card must not repeat in Detailed section');
+  // Inline AI echo card renders inside AI disclosure so user sees AI output right where they clicked
+  assert.ok(html.includes('ai-result-card'));
+
+  // Quick-question chip triggers cloud explanation and opens detail disclosure
+  setupState.detailOpen.value = false;
+  setupState.handleQuickQuestion('这是哪个软件产生的？');
+  assert.equal(setupState.detailOpen.value, true);
+  assert.deepEqual(events, [
+    ['request-analysis', { nodeId: 88, question: '这是哪个软件产生的？', cloudMode: 'content' }],
+  ]);
 });

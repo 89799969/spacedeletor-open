@@ -2314,22 +2314,26 @@ onUnmounted(() => {
 }
 
 .details-drawer-backdrop {
-  width: 360px;
+  width: 380px;
+  height: 100%;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
   min-height: 0;
+  overflow: hidden;
 }
 
 .details-region {
-  flex: 1;
+  flex: 1 1 0%;
+  height: 100%;
   min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 
 .details-empty-region {
-  width: 360px;
+  width: 380px;
   flex-shrink: 0;
   background: var(--bg-surface);
   display: flex;
@@ -2390,13 +2394,17 @@ onUnmounted(() => {
     inset: 0;
     z-index: 180;
     width: auto;
+    height: 100vh;
     background: rgba(15, 23, 42, 0.35);
     align-items: flex-end;
+    overflow: hidden;
   }
 
   .details-region {
     width: min(400px, 100vw);
     height: 100%;
+    max-height: 100vh;
+    overflow: hidden;
     box-shadow: -8px 0 28px rgba(15, 23, 42, 0.16);
   }
 }
