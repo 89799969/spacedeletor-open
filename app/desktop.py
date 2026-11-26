@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 from pathlib import Path
 import socket
@@ -66,8 +67,12 @@ def main():
         listener.bind(("127.0.0.1", args.port))
         listener.listen(128)
         listener.setblocking(False)
-        server = OwnedServer(uvicorn.Config("app.main:app", host="127.0.0.1", port=args.port,
-                                           access_log=False, log_level="warning"))
+        server = OwnedServer(uvicorn.Config(
+            "app.main:app", host="127.0.0.1", port=args.port,
+            access_log=False, log_level="info",
+            # Leave time for application teardown if a request never completes.
+            timeout_graceful_shutdown=5,
+        ))
         owner_fd = sys.stdin.fileno()
         def watch_owner():
             try:
@@ -77,6 +82,7 @@ def main():
                     pass
             finally:
                 server.should_exit = True
+                logging.getLogger("uvicorn.error").info("Desktop owner input ended; requesting shutdown")
         threading.Thread(target=watch_owner, name="desktop-owner", daemon=True).start()
         try:
             asyncio.run(server.serve(sockets=[listener]))
