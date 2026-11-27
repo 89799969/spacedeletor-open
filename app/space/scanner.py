@@ -59,6 +59,7 @@ class SpaceScanner:
         is_cancelled: Optional[Callable[[], bool]] = None,
         is_paused: Optional[Callable[[], bool]] = None,
         on_progress: Optional[Callable[[dict], None]] = None,
+        estimate: Optional[dict] = None,
     ) -> dict:
         began_time = time.monotonic()
         root_res = root_path.resolve()
@@ -70,6 +71,14 @@ class SpaceScanner:
                 exclude_norm.add(normalize_rel_key(rel))
             except ValueError:
                 pass
+
+        est_basis = estimate.get("basis") if isinstance(estimate, dict) else None
+        est_entries = estimate.get("estimated_entries") if isinstance(estimate, dict) else None
+        est_bytes = (
+            estimate.get("estimated_allocated_bytes")
+            if isinstance(estimate, dict) and estimate.get("estimated_allocated_bytes") is not None
+            else (estimate.get("estimated_logical_bytes") if isinstance(estimate, dict) else None)
+        )
 
         # Metrics
         metrics = {
@@ -86,7 +95,26 @@ class SpaceScanner:
             "db_commit_count": 0,
             "duration_seconds": 0.0,
             "coverage": CoverageStatus.COMPLETE.value,
+            "estimate_basis": est_basis,
+            "estimated_entries": est_entries,
+            "estimated_bytes": est_bytes,
+            "top_level_dirs_total": 0,
+            "top_level_dirs_done": 0,
+            "progress_percent": 0 if est_basis else None,
         }
+
+        def update_progress_estimate() -> None:
+            pct: Optional[int] = None
+            if est_basis in ("history", "history_parent") and est_entries and est_entries > 0:
+                pct = int(round((metrics["entries_enumerated"] / est_entries) * 100))
+            elif est_basis == "volume_used" and est_bytes and est_bytes > 0:
+                observed = metrics["allocated_bytes"] or metrics["logical_bytes"]
+                pct = int(round((observed / est_bytes) * 100))
+            elif metrics["top_level_dirs_total"] > 0:
+                metrics["estimate_basis"] = "top_level_dirs"
+                pct = int(round((metrics["top_level_dirs_done"] / metrics["top_level_dirs_total"]) * 100))
+            if pct is not None:
+                metrics["progress_percent"] = min(98, max(0, pct))
 
         # 1. Insert Root Node
         root_st = root_res.stat()
@@ -110,9 +138,10 @@ class SpaceScanner:
         root_id = self.store.insert_node(root_node)
         current_node_id = max(root_id, self.store.get_max_node_id())
 
-        # Work queue: stack of (node_id, abs_path, rel_path)
-        # Using explicit stack/list for deterministic depth-first or breadth-first without recursion
-        stack = [(root_id, root_res, "")]
+        # Work queue: stack of (node_id, abs_path, rel_path, top_branch_id)
+        # Using explicit stack/list for deterministic depth-first traversal without recursion
+        stack: list[tuple[int, Path, str, Optional[int]]] = [(root_id, root_res, "", None)]
+        branch_pending: dict[int, int] = {}
 
         # For bottom-up tree aggregation
         # dir_id -> {'parent_id': id, 'direct_files': count, 'direct_dirs': count, 'direct_bytes': bytes, 'direct_allocated': bytes, 'sub_dirs': [ids]}
@@ -150,9 +179,18 @@ class SpaceScanner:
                 metrics["db_commit_count"] += 1
                 pending_batch = []
                 last_commit_time = time.monotonic()
+                update_progress_estimate()
                 if on_progress:
                     on_progress(metrics)
 
+        def finish_branch_node(branch_id: Optional[int]) -> None:
+            if branch_id is not None and branch_id in branch_pending:
+                branch_pending[branch_id] -= 1
+                if branch_pending[branch_id] <= 0:
+                    del branch_pending[branch_id]
+                    metrics["top_level_dirs_done"] += 1
+
+        cancelled = False
         try:
             while stack:
                 if is_cancelled and is_cancelled():
@@ -166,7 +204,7 @@ class SpaceScanner:
                             raise ScannerInterrupted("扫描在暂停期间被取消")
                         time.sleep(0.05)
 
-                curr_id, curr_abs, curr_rel = stack.pop()
+                curr_id, curr_abs, curr_rel, curr_branch = stack.pop()
                 metrics["current_path"] = str(curr_abs)
 
                 # Check exclusion
@@ -177,6 +215,7 @@ class SpaceScanner:
                     or curr_norm in DEFAULT_SYSTEM_EXCLUDES
                     or any(curr_norm.startswith(ex + "/") for ex in DEFAULT_SYSTEM_EXCLUDES)
                 ):
+                    finish_branch_node(curr_branch)
                     continue
 
                 metrics["scandir_calls"] += 1
@@ -184,6 +223,7 @@ class SpaceScanner:
                     entries_iter = self.source.scandir(curr_abs)
                 except OSError as exc:
                     record_directory_error(curr_id, exc)
+                    finish_branch_node(curr_branch)
                     continue
 
                 with entries_iter as it:
@@ -193,6 +233,7 @@ class SpaceScanner:
                             metrics["coverage"] = CoverageStatus.PARTIAL.value
                             raise ScannerInterrupted("扫描被用户或系统取消")
                         if metrics["entries_enumerated"] % 500 == 0 and on_progress:
+                            update_progress_estimate()
                             on_progress(metrics)
                         name = entry.name
                         sub_rel = f"{curr_rel}/{name}" if curr_rel else name
@@ -308,7 +349,15 @@ class SpaceScanner:
                                 "alloc_complete": True,
                                 "sub_dirs": [],
                             }
-                            stack.append((node_id, sub_abs, sub_rel))
+                            if curr_id == root_id:
+                                next_branch = node_id
+                                branch_pending[next_branch] = 1
+                                metrics["top_level_dirs_total"] += 1
+                            else:
+                                next_branch = curr_branch
+                                if next_branch is not None and next_branch in branch_pending:
+                                    branch_pending[next_branch] += 1
+                            stack.append((node_id, sub_abs, sub_rel, next_branch))
 
                         if (
                             len(pending_batch) >= BATCH_SIZE_LIMIT
@@ -316,11 +365,23 @@ class SpaceScanner:
                         ):
                             flush_batch()
 
+                finish_branch_node(curr_branch)
+
             flush_batch()
 
+        except ScannerInterrupted:
+            cancelled = True
+            raise
         finally:
-            flush_batch()
-            self.store.record_directory_errors(directory_errors)
+            if cancelled:
+                pending_batch = []
+                try:
+                    self.store.cleanup_unaggregated_generation(session_id, generation)
+                except Exception:
+                    pass
+            else:
+                flush_batch()
+                self.store.record_directory_errors(directory_errors)
 
         # 2. Bottom-up Directory Aggregation
         # Post-order traversal of dir_tree to compute full subtree size
@@ -365,6 +426,7 @@ class SpaceScanner:
         compute_dir_agg(root_id)
         self.store.save_aggregates_batch(agg_results)
 
+        metrics["progress_percent"] = 100
         metrics["duration_seconds"] = time.monotonic() - began_time
         metrics["content_bytes_read"] = self.source.content_bytes_read
         return metrics

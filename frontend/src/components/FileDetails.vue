@@ -171,6 +171,9 @@ const blockers = computed(() => {
   return Array.isArray(effectiveDetails.value?.blockers) ? effectiveDetails.value.blockers : [];
 });
 
+const isProtected = computed(() => blockers.value.length > 0);
+const isKeptPath = computed(() => Boolean(effectiveDetails.value?.is_kept_path) || props.savedDecision === 'keep_path');
+
 const warnings = computed(() => {
   return Array.isArray(effectiveDetails.value?.warnings) ? effectiveDetails.value.warnings : [];
 });
@@ -511,10 +514,18 @@ function handleLocalRefresh() {
           type="button"
           class="sd-btn flex-grow-btn"
           :class="isInDraft ? 'btn-in-draft' : 'sd-btn-primary'"
+          :disabled="isProtected && !isInDraft"
+          :title="isProtected && !isInDraft ? '受保护对象，详细限制见下方「详细说明」' : ''"
           @click="$emit('toggle-draft', node)"
         >
-          <AppIcon :name="isInDraft ? 'check' : 'trash'" :size="13" />
-          <span>{{ isInDraft ? '已加入待清理（移除）' : '加入待清理' }}</span>
+          <AppIcon :name="isInDraft ? 'check' : (isProtected ? 'shield' : 'trash')" :size="13" />
+          <span>
+            {{
+              isInDraft
+                ? '已加入待清理（移除）'
+                : (isProtected ? '受保护，不可加入' : '加入待清理')
+            }}
+          </span>
         </button>
 
         <button
@@ -527,22 +538,32 @@ function handleLocalRefresh() {
         </button>
 
         <button
+          v-if="isKeptPath"
+          type="button"
+          class="sd-btn btn-keep-active"
+          @click="$emit('save-decision', { action: 'unkeep_path', node })"
+          title="解除持续保留后，重新扫描该目录时不再自动跳过此对象"
+        >
+          取消持续保留
+        </button>
+        <button
+          v-else
           type="button"
           class="sd-btn"
-          :class="{ 'btn-keep-active': savedDecision === 'keep_path' }"
           @click="$emit('save-decision', { action: 'keep_path', node })"
+          title="在此目录及同路径后续扫描中持续保留，不会被加入清理执行"
         >
           持续保留
         </button>
       </div>
 
       <!-- Saved Decision Note -->
-      <div v-if="savedDecision" class="callout callout-emerald">
+      <div v-if="isKeptPath || savedDecision" class="callout callout-emerald">
         <AppIcon name="check" :size="13" class="callout-ico" />
         <span>
           {{
-            savedDecision === 'keep_path'
-              ? '已设为持续保留路径，后续清理计划会自动跳过此对象。'
+            isKeptPath
+              ? '已设为持续保留路径（同路径重新扫描自动继承），清理计划会自动跳过此对象。'
               : '已标记为本次保留，并从待清理清单移出。'
           }}
         </span>

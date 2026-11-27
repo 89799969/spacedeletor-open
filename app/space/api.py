@@ -350,6 +350,18 @@ def create_preview_job(
         raise HTTPException(status_code=409, detail=str(e))
 
 
+@protected_router.get("/sessions/{session_id}/plans")
+def list_session_plans(
+    session_id: str,
+    limit: int = Query(20, ge=1, le=50),
+    service: SpaceService = Depends(get_space_service),
+):
+    try:
+        return {"plans": service.list_session_plans(session_id, limit=limit)}
+    except RecordNotFound as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
 @protected_router.get("/plans/{plan_id}")
 def get_plan(plan_id: str, service: SpaceService = Depends(get_space_service)):
     try:

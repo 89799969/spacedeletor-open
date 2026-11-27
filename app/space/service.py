@@ -131,7 +131,8 @@ class SpaceService:
             "space.sqlite-shm",
             "workspace.sqlite",
         ]
-        default_keep = []
+        # Inherit persistent keep rules from the most recent session of the same root_path
+        default_keep = self.store.get_latest_keep_paths_for_root(str(norm_path))
 
         session = Session(
             id=session_id,
@@ -161,6 +162,7 @@ class SpaceService:
 
     def list_sessions_summary(self) -> list[dict]:
         sessions = self.store.list_sessions()
+        plan_counts = self.store.count_executed_plans_by_session()
         results = []
         for s in sessions:
             gen = self.store.get_latest_generation(s.id)
@@ -178,6 +180,7 @@ class SpaceService:
                 "total_dirs": ov.get("total_dirs", 0),
                 "units_count": ov.get("units_count", 0),
                 "coverage_status": ov.get("coverage_status", "PARTIAL"),
+                "plans_count": plan_counts.get(s.id, 0),
             })
         return results
 
@@ -187,6 +190,26 @@ class SpaceService:
         if active:
             raise Conflict("该会话尚有后台任务正在运行，请先终止任务")
         self.store.delete_session(session_id)
+
+    def _estimate_scan_scope(self, root_path: str, exclude_session_id: Optional[str] = None) -> Optional[dict]:
+        """Fast pre-scan estimate without extra disk traversal: history baseline -> drive used bytes."""
+        baseline = self.store.get_scan_baseline(root_path, exclude_session_id=exclude_session_id)
+        if baseline:
+            return baseline
+        try:
+            resolved = Path(root_path).resolve()
+            if resolved.parent == resolved:
+                usage = shutil.disk_usage(resolved)
+                if usage.used > 0:
+                    return {
+                        "basis": "volume_used",
+                        "estimated_entries": None,
+                        "estimated_logical_bytes": None,
+                        "estimated_allocated_bytes": int(usage.used),
+                    }
+        except Exception:
+            pass
+        return None
 
     # 3. Scanning Jobs
     def start_scan_job(
@@ -200,7 +223,10 @@ class SpaceService:
         latest_gen = self.store.get_latest_generation(session_id)
         new_gen = latest_gen + 1
 
-        payload = {"mode": mode, "root_path": session.root_path, "generation": new_gen}
+        # Stable client payload for idempotency: exclude server-assigned generation
+        # so identical retries with the same request_id return the original job instead of 409.
+        payload = {"mode": mode, "root_path": session.root_path}
+        estimate = self._estimate_scan_scope(session.root_path, exclude_session_id=session_id)
 
         def run_scan(is_cancelled, is_paused, on_progress=None):
             return self.scanner.scan(
@@ -213,6 +239,7 @@ class SpaceService:
                 is_cancelled=is_cancelled,
                 is_paused=is_paused,
                 on_progress=on_progress,
+                estimate=estimate,
             )
 
         return self.job_manager.start_job(
@@ -288,22 +315,57 @@ class SpaceService:
     ) -> dict:
         self.store.get_session(session_id)
         gen = generation if generation is not None else self.store.get_latest_generation(session_id)
+
+        clean_cat = category.strip().lower() if category else None
+        if clean_cat in ("", "all"):
+            clean_cat = None
+        clean_q = query.strip().lower() if query else ""
+
+        # Fast SQL-pushed path for flat queries (converge_projects=False)
+        if not converge_projects:
+            flat = self.store.query_flat_units(
+                session_id,
+                gen,
+                offset=offset,
+                limit=limit,
+                category=clean_cat,
+                query_text=clean_q or None,
+            )
+            return {
+                "units": flat["units"],
+                "total_count": flat["total_count"],
+                "top_level_count": flat["raw_units_count"],
+                "raw_units_count": flat["raw_units_count"],
+                "category_counts": flat["category_counts"],
+                "converged": False,
+            }
+
         all_units = self.store.list_enriched_units(session_id, gen)
 
-        # Build project convergence hierarchy: fold nested projects & attach top-level derived dirs
+        # Build project convergence hierarchy in O(N * path_depth) using hash prefix lookups
         project_units = [u for u in all_units if u["category"] == "project" and u["norm_path_key"]]
-        # Sort by path depth ascending so outermost projects come first
         project_units_by_depth = sorted(
             project_units,
             key=lambda u: (u["norm_path_key"].count("/"), u["id"]),
         )
         top_projects: list[dict] = []
-        top_project_prefixes: list[tuple[str, dict]] = []
+        top_project_by_key: dict[str, dict] = {}
         top_project_by_node_id: dict[int, dict] = {}
+
+        def _find_ancestor_dict(norm_key: str, lookup: dict[str, dict]) -> Optional[dict]:
+            if not norm_key or not lookup:
+                return None
+            idx = norm_key.find("/")
+            while idx != -1:
+                owner = lookup.get(norm_key[:idx])
+                if owner is not None:
+                    return owner
+                idx = norm_key.find("/", idx + 1)
+            return None
 
         for pu in project_units_by_depth:
             pkey = pu["norm_path_key"]
-            if any(pkey.startswith(pfx) for pfx, _ in top_project_prefixes):
+            if _find_ancestor_dict(pkey, top_project_by_key) is not None:
                 continue
             cloned = {
                 **pu,
@@ -313,7 +375,7 @@ class SpaceService:
                 "derived_allocated_bytes": None,
             }
             top_projects.append(cloned)
-            top_project_prefixes.append((pkey + "/", cloned))
+            top_project_by_key[pkey] = cloned
             top_project_by_node_id[pu["node_id"]] = cloned
 
         standalone_non_projects: list[dict] = []
@@ -325,11 +387,7 @@ class SpaceService:
             ev_parent_nid = (u.get("evidence") or {}).get("parent_project_node_id")
             owner = top_project_by_node_id.get(ev_parent_nid) if ev_parent_nid else None
             if owner is None:
-                ukey = u["norm_path_key"]
-                for pfx, proj in top_project_prefixes:
-                    if ukey.startswith(pfx):
-                        owner = proj
-                        break
+                owner = _find_ancestor_dict(u["norm_path_key"], top_project_by_key)
             if owner is not None:
                 derived_candidates_by_proj[owner["node_id"]].append(u)
             else:
@@ -337,17 +395,18 @@ class SpaceService:
 
         for proj in top_projects:
             cands = derived_candidates_by_proj.get(proj["node_id"], [])
-            # Deduplicate ancestor/descendant among derived units inside the same project
+            if not cands:
+                continue
             by_depth = sorted(cands, key=lambda d: (d["norm_path_key"].count("/"), d["id"]))
             kept: list[dict] = []
-            kept_prefixes: list[str] = []
+            kept_keys: dict[str, dict] = {}
             for d in by_depth:
                 dkey = d["norm_path_key"]
-                if any(dkey.startswith(kp) for kp in kept_prefixes):
+                if _find_ancestor_dict(dkey, kept_keys) is not None:
                     continue
                 kept.append({k: v for k, v in d.items() if k != "norm_path_key"})
                 if dkey:
-                    kept_prefixes.append(dkey + "/")
+                    kept_keys[dkey] = d
             kept.sort(key=lambda d: (-int(d["logical_bytes"] or 0), int(d["id"])))
             proj["derived_units"] = kept
             proj["derived_count"] = len(kept)
@@ -364,15 +423,8 @@ class SpaceService:
         for u in all_units:
             cat = u["category"]
             if cat == "project":
-                if not converge_projects:
-                    category_counts["project"] = sum(1 for x in all_units if x["category"] == "project")
                 continue
             category_counts[cat] = category_counts.get(cat, 0) + 1
-
-        clean_cat = category.strip().lower() if category else None
-        if clean_cat in ("", "all"):
-            clean_cat = None
-        clean_q = query.strip().lower() if query else ""
 
         def _matches_query(item: dict) -> bool:
             if not clean_q:
@@ -389,10 +441,10 @@ class SpaceService:
             return False
 
         is_converged_view = False
-        if converge_projects and clean_cat in (None, "project") and not clean_q:
+        if clean_cat in (None, "project") and not clean_q:
             pool = [u for u in converged_top if clean_cat is None or u["category"] == clean_cat]
             is_converged_view = True
-        elif converge_projects and clean_cat == "project":
+        elif clean_cat == "project":
             pool = [u for u in top_projects if _matches_query(u)]
             pool.sort(key=lambda u: (-int(u["logical_bytes"] or 0), int(u["id"])))
             is_converged_view = True
@@ -567,12 +619,51 @@ class SpaceService:
             }
         return _do_preview()
 
+    def list_session_plans(self, session_id: str, limit: int = 20) -> list[dict]:
+        session = self.store.get_session(session_id)
+        plans = self.store.list_plans_for_session(session_id, limit=limit)
+        results = []
+        for plan in plans:
+            items = self.store.get_plan_items(plan.id)
+            if plan.status.value == "DRAFT" and not any(it.status.value != "PENDING" for it in items):
+                continue
+            results.append({
+                "id": plan.id,
+                "session_id": plan.session_id,
+                "root_path": session.root_path,
+                "generation": plan.generation,
+                "policy_revision": plan.policy_revision,
+                "status": plan.status.value,
+                "total_items": plan.total_items,
+                "total_bytes": plan.total_bytes,
+                "created_at": plan.created_at,
+                "updated_at": plan.updated_at,
+                "expires_at": plan.expires_at,
+                "content_budget_bytes": getattr(plan, "content_budget_bytes", 8589934592),
+                "items": [
+                    {
+                        "id": it.id,
+                        "node_id": it.node_id,
+                        "relative_path": it.relative_path,
+                        "kind": it.kind,
+                        "size_bytes": it.size_bytes,
+                        "status": it.status.value,
+                        "error": it.error,
+                        "receipt": it.receipt,
+                    }
+                    for it in items
+                ],
+            })
+        return results
+
     def get_plan(self, plan_id: str) -> dict:
         plan = self.store.get_plan(plan_id)
+        session = self.store.get_session(plan.session_id)
         items = self.store.get_plan_items(plan_id)
         return {
             "id": plan.id,
             "session_id": plan.session_id,
+            "root_path": session.root_path,
             "generation": plan.generation,
             "policy_revision": plan.policy_revision,
             "status": plan.status.value,
@@ -642,7 +733,16 @@ class SpaceService:
 
     # 7. Content Understanding and User Draft/Decisions
     def get_node_details(self, session_id: str, node_id: int) -> dict:
-        return self.analysis_service.get_details(session_id, node_id)
+        detail = self.analysis_service.get_details(session_id, node_id)
+        try:
+            policy = self.store.get_policy(session_id)
+            rel_norm = str(detail.get("relative_path") or "").replace("\\", "/").strip("/").lower()
+            keep_norms = {str(k).replace("\\", "/").strip("/").lower() for k in (policy.keep or [])}
+            detail["is_kept_path"] = bool(rel_norm and rel_norm in keep_norms)
+            detail["policy_revision"] = policy.revision
+        except Exception:
+            detail["is_kept_path"] = False
+        return detail
 
     def start_analysis_job(
         self,
@@ -873,6 +973,28 @@ class SpaceService:
             )
             # Remove keep paths from draft
             new_ids = existing_ids.difference(node_ids)
+        elif action == "unkeep_path":
+            policy = self.store.get_policy(session_id)
+            remove_norms: set[str] = set()
+            for nid in node_ids:
+                try:
+                    node = self.store.get_node(nid)
+                    remove_norms.add(node.relative_path.replace("\\", "/").strip("/").lower())
+                    self.store.save_user_decision(session_id, latest_gen, nid, node.relative_path, "unkeep_path")
+                except Exception:
+                    pass
+            new_keep = [
+                kp for kp in policy.keep
+                if kp.replace("\\", "/").strip("/").lower() not in remove_norms
+            ]
+            if new_keep != list(policy.keep):
+                self.store.update_policy(
+                    session_id=session_id,
+                    expected_revision=policy.revision,
+                    new_exclude=policy.exclude_scan,
+                    new_keep=new_keep,
+                )
+            new_ids = existing_ids
         elif action == "keep_once":
             for nid in node_ids:
                 try:

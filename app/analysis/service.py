@@ -4,7 +4,10 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import re
 from typing import Callable, Optional
+
+_RELATIVE_TIME_RE = re.compile(r'（(?:24 小时内修改过|距今约 \d+ 天未修改)）')
 
 from app.analysis.models import NodeAnalysisDetail
 from app.space.analysis import explain, inspect_node
@@ -27,7 +30,10 @@ class AnalysisService:
             parts.append(str(p.get('name', '')))
             parts.append(str(p.get('text', '')))
         for f in detail.get('facts', []):
-            parts.append(str(f.get('text', '')))
+            # Strip wall-clock relative-age suffixes so advancing the clock alone
+            # never marks an unchanged file's persisted explanation as stale.
+            text = _RELATIVE_TIME_RE.sub('', str(f.get('text', '')))
+            parts.append(text)
         return hashlib.sha256('|'.join(parts).encode('utf-8')).hexdigest()
 
     def get_details(self, session_id: str, node_id: int) -> dict:

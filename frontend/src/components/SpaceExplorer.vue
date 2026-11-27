@@ -46,6 +46,10 @@ const customPath = ref('');
 const scanMode = ref('full_metadata'); // 'full_metadata' | 'experiment_pruned'
 const cloudAuthorized = ref(false); // Default OFF
 const savedSessions = ref([]);
+const isLoadingSessions = ref(false);
+const sessionsError = ref('');
+const deletingSessionId = ref(null);
+const loadingSessionId = ref(null);
 const session = ref(null);
 const overview = ref(null);
 const policyRevision = ref(1);
@@ -179,15 +183,19 @@ const subsumedDraftIds = computed(() => {
 const totalDraftBytes = computed(() => draftEffectiveBytes.value);
 
 const activeUnresolvedList = computed(() => {
-  const opNames = {
-    scan: '扫描任务',
-    analysis: '内容分析',
-    preview: '回收计划核验',
-    execution: '移入回收站执行',
-  };
-  return Object.entries(unresolvedPointers.value)
-    .filter(([, ptr]) => Boolean(ptr))
-    .map(([op, ptr]) => ({ op, label: opNames[op] || op, ptr }));
+  // Never nag the user with recovery banners while a normal operation is actively running.
+  if (isScanning.value || isAnalyzing.value || isPreparingPlan.value || isExecuting.value) {
+    return [];
+  }
+  // Only surface user-facing recovery for mutating cleanup execution;
+  // read-only scan/analysis/preview pointers reconcile silently on mount.
+  const execPtr = unresolvedPointers.value.execution;
+  if (!execPtr) return [];
+  return [{
+    op: 'execution',
+    message: '上次清理操作未确认完成，点击同步最新结果',
+    ptr: execPtr,
+  }];
 });
 
 // Timer
@@ -322,11 +330,15 @@ async function checkActiveJobs() {
 }
 
 async function loadSavedSessions() {
+  isLoadingSessions.value = true;
+  sessionsError.value = '';
   try {
     const res = await spaceApi.listSessions();
     savedSessions.value = (res.sessions || []).filter(s => s.total_files > 0 || s.logical_bytes > 0);
-  } catch {
-    // Ignore transient list failure
+  } catch (err) {
+    sessionsError.value = err?.message || '读取历史扫描记录失败，请稍后重试。';
+  } finally {
+    isLoadingSessions.value = false;
   }
 }
 
@@ -413,6 +425,8 @@ async function hydrateSessionWorkspace(targetSession, scopeToken) {
 }
 
 async function loadExistingSession(sessionItem, { preservePointers = false, preserveMessages = false } = {}) {
+  if (!sessionItem || loadingSessionId.value === sessionItem.id) return;
+  loadingSessionId.value = sessionItem.id;
   resetScope({ preservePointers, preserveMessages });
   const scopeToken = activeScopeToken;
 
@@ -431,6 +445,10 @@ async function loadExistingSession(sessionItem, { preservePointers = false, pres
   } catch (err) {
     if (scopeToken === activeScopeToken) {
       errorMessage.value = `载入历史数据失败: ${err.message}`;
+    }
+  } finally {
+    if (loadingSessionId.value === sessionItem.id) {
+      loadingSessionId.value = null;
     }
   }
 }
@@ -473,9 +491,33 @@ async function runRecognitionOnExisting(sessionItem) {
   }
 }
 
+async function viewSessionPlans(sessionItem) {
+  if (!sessionItem) return;
+  errorMessage.value = '';
+  try {
+    const res = await spaceApi.listSessionPlans(sessionItem.id);
+    const plans = res?.plans || [];
+    if (plans.length === 0) {
+      statusMessage.value = '该扫描记录暂无历史处理回执。';
+      return;
+    }
+    const latest = plans[0];
+    clearInMemoryApproval();
+    executionRecoveryPending.value = latest.status === 'EXECUTING';
+    applyPlanReceipts(latest, {});
+    showActionReview.value = true;
+  } catch (err) {
+    errorMessage.value = `读取历史处理记录失败: ${err.message}`;
+  }
+}
+
 async function deleteExistingSession(sessionItem) {
+  if (!sessionItem || deletingSessionId.value === sessionItem.id) return;
+  deletingSessionId.value = sessionItem.id;
+  errorMessage.value = '';
   try {
     await spaceApi.deleteSession(sessionItem.id);
+    savedSessions.value = savedSessions.value.filter(s => s.id !== sessionItem.id);
     if (session.value?.id === sessionItem.id) {
       resetScope();
       session.value = null;
@@ -484,6 +526,10 @@ async function deleteExistingSession(sessionItem) {
     await loadSavedSessions();
   } catch (err) {
     errorMessage.value = `删除历史记录失败: ${err.message}`;
+  } finally {
+    if (deletingSessionId.value === sessionItem.id) {
+      deletingSessionId.value = null;
+    }
   }
 }
 
@@ -566,8 +612,18 @@ async function startScan() {
 
     clearMatchingRecoveryPointer('scan', scanReqId);
 
-    // Auto-run semantic boundary recognition after scan completion
-    statusMessage.value = '元数据扫描完成，正在聚合识别用途单元...';
+    // Open workspace immediately after metadata enumeration so user can inspect large files/dirs right away
+    activeTab.value = 'large_files';
+    await hydrateSessionWorkspace(createdSession, scopeToken);
+    await loadSavedSessions();
+    if (scopeToken !== activeScopeToken || session.value?.id !== createdSession.id) {
+      stopTimer();
+      currentJob.value = null;
+      return;
+    }
+
+    // Run semantic boundary recognition without blocking workspace browsing
+    statusMessage.value = '已展示大文件与目录结构，后台正在识别用途单元...';
     try {
       const recJob = await spaceApi.startRecognitionJob(createdSession.id, `rec_${Date.now()}`, 'semantic_boundary');
       if (scopeToken !== activeScopeToken || session.value?.id !== createdSession.id) return;
@@ -584,7 +640,14 @@ async function startScan() {
     currentJob.value = null;
     if (scopeToken !== activeScopeToken || session.value?.id !== createdSession.id) return;
 
-    await hydrateSessionWorkspace(createdSession, scopeToken);
+    const refreshedOv = await spaceApi.getOverview(createdSession.id).catch(() => null);
+    if (scopeToken !== activeScopeToken || session.value?.id !== createdSession.id) return;
+    if (refreshedOv) {
+      overview.value = refreshedOv;
+      if (refreshedOv.units_count > 0) {
+        await loadUnits({ offset: 0, append: false, scopeToken });
+      }
+    }
     await loadSavedSessions();
     if (!errorMessage.value) {
       statusMessage.value = '空间扫描与用途识别完成。';
@@ -672,7 +735,7 @@ async function cancelScan() {
 async function attachToRunningJob(job) {
   conflictJob.value = null;
   errorMessage.value = '';
-  statusMessage.value = `正在连接后台任务 (${job.id})...`;
+  statusMessage.value = '正在同步后台任务进度...';
   const scopeToken = activeScopeToken;
   currentJob.value = job;
   startTimer();
@@ -709,18 +772,34 @@ async function attachToRunningJob(job) {
   }
 }
 
-async function terminateAllBackgroundJobs() {
+async function terminateAllBackgroundJobs(targetJob = null) {
+  const jobId = targetJob?.id || targetJob?.job_id || conflictJob.value?.id || conflictJob.value?.job_id;
   try {
-    await spaceApi.cancelAllJobs();
-    conflictJob.value = null;
-    currentJob.value = null;
-    stopTimer();
-    clearRecoveryPointer('scan');
-    statusMessage.value = '已请求终止所有后台任务。';
+    if (jobId) {
+      await spaceApi.cancelJob(jobId);
+      if (conflictJob.value && (conflictJob.value.id === jobId || conflictJob.value.job_id === jobId)) {
+        conflictJob.value = null;
+      }
+      if (currentJob.value && (currentJob.value.id === jobId || currentJob.value.job_id === jobId)) {
+        currentJob.value = null;
+        stopTimer();
+      }
+      if ((targetJob?.operation || conflictJob.value?.operation) === 'scan') {
+        clearRecoveryPointer('scan');
+      }
+      statusMessage.value = '已请求停止该后台任务。';
+    } else {
+      await spaceApi.cancelAllJobs();
+      conflictJob.value = null;
+      currentJob.value = null;
+      stopTimer();
+      clearRecoveryPointer('scan');
+      statusMessage.value = '已请求停止后台任务。';
+    }
     errorMessage.value = '';
     await checkActiveJobs();
   } catch (err) {
-    errorMessage.value = `终止后台任务失败: ${err.message}`;
+    errorMessage.value = `停止后台任务失败: ${err.message}`;
   }
 }
 
@@ -1183,7 +1262,11 @@ async function saveDecision({ action, node }) {
     if (!res || !Array.isArray(res.items)) {
       await loadDraft(scopeToken);
     }
-    savedDecisionsMap.value.set(node.id, action);
+    if (action === 'unkeep_path') {
+      savedDecisionsMap.value.delete(node.id);
+    } else {
+      savedDecisionsMap.value.set(node.id, action);
+    }
 
     if (activePlan.value) {
       activePlan.value = null;
@@ -1338,6 +1421,9 @@ function applyPlanReceipts(updatedPlan, execMetrics = {}) {
     items_unknown: execMetrics.items_unknown != null
       ? execMetrics.items_unknown
       : items.filter(i => i.status === 'UNKNOWN').length,
+    items_cancelled: execMetrics.items_cancelled != null
+      ? execMetrics.items_cancelled
+      : items.filter(i => i.status === 'CANCELLED').length,
   };
 }
 
@@ -1747,7 +1833,7 @@ async function reconcilePointer(op) {
         await attachToRunningJob(job);
       } else {
         conflictJob.value = job;
-        statusMessage.value = `原任务 ${job.id} 仍在后台运行 (${job.status})，可连入查看。`;
+        statusMessage.value = '上次任务仍在后台运行，可连入查看进度。';
       }
       return;
     }
@@ -1980,7 +2066,8 @@ onMounted(async () => {
     }
   } catch {}
 
-  // Reconcile owning session
+  // Reconcile owning session (only for active recovery or running background job;
+  // normal cold launch stays on the initial scope/history page).
   if (recoveredOwningSessionId) {
     const owningSession = savedSessions.value.find(s => s.id === recoveredOwningSessionId)
       || await spaceApi.getSession(recoveredOwningSessionId).catch(() => null);
@@ -1991,8 +2078,6 @@ onMounted(async () => {
     }
   } else if (conflictJob.value) {
     await attachToRunningJob(conflictJob.value);
-  } else if (savedSessions.value.length > 0 && !session.value) {
-    await loadExistingSession(savedSessions.value[0], { preservePointers: true, preserveMessages: true });
   }
 
   // Restore matching plan and receipts onto reconciled session
@@ -2046,6 +2131,10 @@ onUnmounted(() => {
       :has-active-plan="!!activePlan"
       :show-action-review="showActionReview"
       :connection-ok="connectionOk"
+      :deleting-session-id="deletingSessionId"
+      :loading-session-id="loadingSessionId"
+      :is-loading-sessions="isLoadingSessions"
+      :sessions-error="sessionsError"
       @update:selected-root="selectedRoot = $event"
       @update:custom-path="customPath = $event"
       @update:scan-mode="scanMode = $event"
@@ -2059,25 +2148,26 @@ onUnmounted(() => {
       @load-session="loadExistingSession"
       @delete-session="deleteExistingSession"
       @recognize-session="runRecognitionOnExisting"
+      @view-session-plans="viewSessionPlans"
       @attach-conflict="attachToRunningJob"
       @terminate-conflict="terminateAllBackgroundJobs"
       @refresh-env="refreshEnvironment"
       @open-plan-review="showActionReview = true"
     />
 
-    <!-- Persistent Unresolved Lost-Response Reconciliation Strip (cannot be dismissed without GET check) -->
-    <div v-if="activeUnresolvedList.length > 0" class="top-banner recovery" role="region" aria-label="未对账请求恢复">
+    <!-- Execution Recovery Strip (only shown for unresolved cleanup execution when idle) -->
+    <div v-if="activeUnresolvedList.length > 0" class="top-banner recovery" role="region" aria-label="清理结果同步">
       <AppIcon name="history" :size="14" />
       <div class="recovery-items">
         <span v-for="entry in activeUnresolvedList" :key="entry.op" class="recovery-chip">
-          <span>待对账：<strong>{{ entry.label }}</strong>（<code class="mono">{{ entry.ptr.requestId }}</code>）</span>
+          <span>{{ entry.message }}</span>
           <button
             type="button"
             class="sd-btn sd-btn-primary sd-btn-sm"
             :disabled="isReconciling"
             @click="reconcilePointer(entry.op)"
           >
-            {{ isReconciling ? '查询中...' : '查询原任务状态 (GET)' }}
+            {{ isReconciling ? '同步中...' : '同步最新结果' }}
           </button>
           <button
             v-if="unconfirmedMissingOps.has(entry.op)"
@@ -2087,7 +2177,7 @@ onUnmounted(() => {
             @click="abandonUnresolvedPointer(entry.op)"
             title="未查到确认记录，放弃后远端结果仍属未知"
           >
-            放弃未决记录（结果未证实）
+            确认放弃并重置
           </button>
         </span>
       </div>
@@ -2100,7 +2190,7 @@ onUnmounted(() => {
       <button type="button" class="sd-btn sd-btn-sm" @click="errorMessage = ''">关闭</button>
     </div>
 
-    <div v-else-if="statusMessage" class="top-banner info" role="status">
+    <div v-else-if="statusMessage && !isScanning" class="top-banner info" role="status">
       <AppIcon name="info" :size="14" />
       <span class="banner-msg">{{ statusMessage }}</span>
       <button type="button" class="banner-dismiss" @click="statusMessage = ''" aria-label="关闭提示">
@@ -2212,6 +2302,7 @@ onUnmounted(() => {
     <ActionReview
       :visible="showActionReview"
       :plan="activePlan"
+      :root-path="overview?.root_path || session?.root_path || ''"
       :is-executing="isExecuting"
       :receipts="executionReceipts"
       :execution-summary="executionSummary"

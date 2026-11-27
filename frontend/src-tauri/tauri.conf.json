@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "SpaceDeletor — 开发者工作区清理",
+        "title": "SpaceDeletor",
         "width": 1100,
         "height": 800
       }

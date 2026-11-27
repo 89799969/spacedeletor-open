@@ -145,7 +145,7 @@ def test_two_backends_cannot_recover_the_same_ledger(tmp_path):
             assert second.stdout.read() == ""
             assert "already in use" in read_diagnostic(second_diagnostic)
         with urllib.request.urlopen(base + "/session", timeout=5) as response:
-            assert response.status == 200
+            assert response.status == 200 and response.read()
         stop(first, diagnostic)
         assert first.returncode == 0, read_diagnostic(diagnostic)
     with launch(tmp_path) as (third, diagnostic):

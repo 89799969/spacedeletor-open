@@ -639,6 +639,8 @@ test('SpaceExplorer Tauri integration, units pagination, tab root reset, and eff
 
   assert.ok(!invokeCalls.includes('space_backend'), 'Must NEVER probe nonexistent space_backend');
   assert.ok(invokeCalls.includes('workspace_backend'));
+  assert.equal(state.session.value, null, 'Cold launch must stay on initial scope/history page without auto-loading');
+  await state.loadExistingSession({ id: 's1', root_path: 'D:/work', total_files: 10, logical_bytes: 8000, units_count: 60 });
   assert.equal(state.units.value.length, 50);
   assert.equal(state.hasMoreUnits.value, true);
 
@@ -713,6 +715,7 @@ test('SpaceExplorer handles 409 lock-busy execution retry without re-approving a
 
   const { state, mounted, values } = createExplorerHarness({ fetcher });
   for (const cb of mounted) await cb();
+  await state.loadExistingSession({ id: 's1', root_path: 'D:/work', total_files: 2, logical_bytes: 100 });
 
   state.activePlan.value = { id: 'plan_409', session_id: 's1', policy_revision: 1, status: 'DRAFT', items: [] };
   state.showActionReview.value = true;
@@ -1084,6 +1087,7 @@ test('Converged project derived directories, server-side unit filtering, and phy
 
   const { state, mounted } = createExplorerHarness({ fetcher });
   for (const cb of mounted) await cb();
+  await state.loadExistingSession({ id: 's_conv', root_path: 'D:/work', total_files: 10, logical_bytes: 1000, units_count: 2 });
 
   assert.ok(unitRequests[0].includes('converge_projects=true'));
   state.handleUnitCategoryChange('venv');

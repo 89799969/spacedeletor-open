@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import json
+import os
 import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
+
+from app.space.paths import normalize_rel_key
 
 from app.space.models import (
     AggregateRecord,
@@ -39,21 +43,28 @@ class SpaceStore:
         self._lock = threading.Lock()
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self, *, foreign_keys: bool = True, wal: bool = False) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(
             str(self.db_path),
             timeout=30.0,
             check_same_thread=False,
-            isolation_level=None  # autocommit mode, explicit transactions
+            isolation_level=None,  # autocommit mode, explicit transactions
         )
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA synchronous = NORMAL")
-        conn.execute("PRAGMA foreign_keys = ON")
-        return conn
+        try:
+            conn.execute("PRAGMA busy_timeout = 30000")
+            if wal:
+                conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA foreign_keys = ON" if foreign_keys else "PRAGMA foreign_keys = OFF")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connect(wal=True) as conn:
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS sessions (
                     id TEXT PRIMARY KEY,
@@ -225,6 +236,11 @@ class SpaceStore:
                 "ALTER TABLE nodes ADD COLUMN allocated_bytes INTEGER",
                 "ALTER TABLE aggregates ADD COLUMN allocated_bytes INTEGER",
                 "CREATE INDEX IF NOT EXISTS idx_units_cat ON units(session_id, generation, category, node_id)",
+                "CREATE INDEX IF NOT EXISTS idx_nodes_errors ON nodes(session_id, generation) WHERE error IS NOT NULL",
+                "CREATE INDEX IF NOT EXISTS idx_nodes_parent_id ON nodes(parent_id)",
+                "CREATE INDEX IF NOT EXISTS idx_units_node_id ON units(node_id)",
+                "CREATE INDEX IF NOT EXISTS idx_plan_items_node_id ON plan_items(node_id)",
+                "CREATE INDEX IF NOT EXISTS idx_user_decisions_session ON user_decisions(session_id)",
             ):
                 try:
                     conn.execute(ddl)
@@ -253,7 +269,7 @@ class SpaceStore:
             )
 
     def get_draft(self, session_id: str) -> dict | None:
-        with self._lock, self._connect() as conn:
+        with self._connect() as conn:
             row = conn.execute('SELECT * FROM session_drafts WHERE session_id=?', (session_id,)).fetchone()
             if not row:
                 return None
@@ -325,7 +341,7 @@ class SpaceStore:
             ))
 
     def get_analysis_result(self, session_id: str, generation: int, node_id: int) -> dict | None:
-        with self._lock, self._connect() as conn:
+        with self._connect() as conn:
             row = conn.execute(
                 'SELECT * FROM analysis_results WHERE session_id=? AND generation=? AND node_id=?',
                 (session_id, generation, node_id)
@@ -385,7 +401,7 @@ class SpaceStore:
             ''', (session_id, generation, node_id, relative_path, decision_type, now_iso))
 
     def get_user_decisions(self, session_id: str) -> list[dict]:
-        with self._lock, self._connect() as conn:
+        with self._connect() as conn:
             rows = conn.execute(
                 'SELECT * FROM user_decisions WHERE session_id=? ORDER BY id DESC',
                 (session_id,)
@@ -423,7 +439,7 @@ class SpaceStore:
             conn.execute("COMMIT")
 
     def get_session(self, session_id: str) -> Session:
-        with self._lock, self._connect() as conn:
+        with self._connect() as conn:
             row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
             if not row:
                 raise RecordNotFound(f"会话不存在: {session_id}")
@@ -439,7 +455,7 @@ class SpaceStore:
             )
 
     def list_sessions(self) -> list[Session]:
-        with self._lock, self._connect() as conn:
+        with self._connect() as conn:
             rows = conn.execute("SELECT * FROM sessions ORDER BY created_at DESC").fetchall()
             return [
                 Session(
@@ -456,21 +472,30 @@ class SpaceStore:
             ]
 
     def delete_session(self, session_id: str) -> None:
-        with self._lock, self._connect() as conn:
+        # Disable per-row FK cascade scans during full-session drop; we explicitly
+        # delete every child table inside one atomic transaction.
+        with self._lock, self._connect(foreign_keys=False) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            conn.execute("DELETE FROM plan_items WHERE plan_id IN (SELECT id FROM plans WHERE session_id = ?)", (session_id,))
-            conn.execute("DELETE FROM plans WHERE session_id = ?", (session_id,))
-            conn.execute("DELETE FROM policies WHERE session_id = ?", (session_id,))
-            conn.execute("DELETE FROM units WHERE session_id = ?", (session_id,))
-            conn.execute("DELETE FROM aggregates WHERE session_id = ?", (session_id,))
-            conn.execute("DELETE FROM nodes WHERE session_id = ?", (session_id,))
-            conn.execute("DELETE FROM jobs WHERE session_id = ?", (session_id,))
-            conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
-            conn.execute("COMMIT")
+            try:
+                conn.execute("DELETE FROM plan_items WHERE plan_id IN (SELECT id FROM plans WHERE session_id = ?)", (session_id,))
+                conn.execute("DELETE FROM plans WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM policies WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM units WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM aggregates WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM session_drafts WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM analysis_results WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM user_decisions WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM nodes WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM jobs WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
 
     # Policy operations
     def get_policy(self, session_id: str) -> PolicyRecord:
-        with self._lock, self._connect() as conn:
+        with self._connect() as conn:
             row = conn.execute("SELECT * FROM policies WHERE session_id = ?", (session_id,)).fetchone()
             if not row:
                 raise RecordNotFound(f"策略不存在: {session_id}")
@@ -529,7 +554,7 @@ class SpaceStore:
             )
 
     def get_job(self, job_id: str) -> JobRecord:
-        with self._lock, self._connect() as conn:
+        with self._connect() as conn:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             if not row:
                 raise RecordNotFound(f"任务不存在: {job_id}")
@@ -547,7 +572,7 @@ class SpaceStore:
             )
 
     def find_job_by_request(self, session_id: str, request_id: str) -> Optional[JobRecord]:
-        with self._lock, self._connect() as conn:
+        with self._connect() as conn:
             row = conn.execute("SELECT * FROM jobs WHERE session_id = ? AND request_id = ? ORDER BY rowid DESC", (session_id, request_id)).fetchone()
             if not row:
                 return None
@@ -565,7 +590,7 @@ class SpaceStore:
             )
 
     def get_latest_generation(self, session_id: str) -> int:
-        with self._lock, self._connect() as conn:
+        with self._connect() as conn:
             row = conn.execute("SELECT MAX(generation) as max_gen FROM jobs WHERE session_id = ?", (session_id,)).fetchone()
             if row and row["max_gen"] is not None:
                 return row["max_gen"]
@@ -630,7 +655,7 @@ class SpaceStore:
             conn.execute("COMMIT")
 
     def get_node(self, node_id: int) -> NodeRecord:
-        with self._lock, self._connect() as conn:
+        with self._connect() as conn:
             row = conn.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
             if not row:
                 raise RecordNotFound(f"节点不存在: {node_id}")
@@ -640,7 +665,7 @@ class SpaceStore:
         norm_key = relative_path.lower().replace("\\", "/").rstrip("/")
         if norm_key == ".":
             norm_key = ""
-        with self._lock, self._connect() as conn:
+        with self._connect() as conn:
             row = conn.execute(
                 "SELECT * FROM nodes WHERE session_id = ? AND generation = ? AND norm_path_key = ?",
                 (session_id, generation, norm_key)
@@ -648,7 +673,7 @@ class SpaceStore:
             return self._row_to_node(row) if row else None
 
     def get_root_node(self, session_id: str, generation: int) -> Optional[NodeRecord]:
-        with self._lock, self._connect() as conn:
+        with self._connect() as conn:
             row = conn.execute(
                 "SELECT * FROM nodes WHERE session_id = ? AND generation = ? AND parent_id IS NULL",
                 (session_id, generation)
@@ -656,7 +681,7 @@ class SpaceStore:
             return self._row_to_node(row) if row else None
 
     def get_child_nodes(self, session_id: str, generation: int, parent_id: Optional[int]) -> list[NodeRecord]:
-        with self._lock, self._connect() as conn:
+        with self._connect() as conn:
             if parent_id is None:
                 rows = conn.execute(
                     "SELECT * FROM nodes WHERE session_id = ? AND generation = ? AND parent_id IS NULL",
@@ -716,7 +741,7 @@ class SpaceStore:
             conn.execute("COMMIT")
 
     def get_aggregate(self, node_id: int) -> Optional[AggregateRecord]:
-        with self._lock, self._connect() as conn:
+        with self._connect() as conn:
             row = conn.execute("SELECT * FROM aggregates WHERE node_id = ?", (node_id,)).fetchone()
             if not row:
                 return None
@@ -773,7 +798,7 @@ class SpaceStore:
             conn.execute("COMMIT")
 
     def list_units(self, session_id: str, generation: int, offset: int = 0, limit: int = 50) -> list[UnitRecord]:
-        with self._lock, self._connect() as conn:
+        with self._connect() as conn:
             rows = conn.execute(
                 """SELECT u.*
                    FROM units u
@@ -801,11 +826,109 @@ class SpaceStore:
                 for r in rows
             ]
 
+    def query_flat_units(
+        self,
+        session_id: str,
+        generation: int,
+        *,
+        offset: int = 0,
+        limit: int = 50,
+        category: Optional[str] = None,
+        query_text: Optional[str] = None,
+    ) -> dict:
+        """SQL-pushed flat unit pagination, filtering, sorting, and category counts."""
+        limit = min(max(1, limit), 100)
+        offset = max(0, offset)
+        base_from = (
+            "FROM units u "
+            "JOIN nodes n ON u.node_id = n.id "
+            "LEFT JOIN aggregates a ON u.node_id = a.node_id "
+            "WHERE u.session_id = ? AND u.generation = ? "
+            "AND n.observation_status != 'RECYCLED'"
+        )
+        base_params: list[Any] = [session_id, generation]
+
+        filter_clauses: list[str] = []
+        filter_params: list[Any] = []
+        if category:
+            filter_clauses.append("AND u.category = ?")
+            filter_params.append(category)
+
+        clean_q = query_text.strip().lower() if query_text else ""
+        if clean_q:
+            escaped = clean_q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            like_pat = f"%{escaped}%"
+            filter_clauses.append(
+                "AND (n.norm_path_key LIKE ? ESCAPE '\\' OR LOWER(n.name) LIKE ? ESCAPE '\\' OR LOWER(u.rule_id) LIKE ? ESCAPE '\\')"
+            )
+            filter_params.extend([like_pat, like_pat, like_pat])
+
+        where_extra = (" " + " ".join(filter_clauses)) if filter_clauses else ""
+
+        with self._connect() as conn:
+            cat_rows = conn.execute(
+                f"SELECT u.category, COUNT(*) AS c {base_from} GROUP BY u.category",
+                base_params,
+            ).fetchall()
+            category_counts = {r["category"]: int(r["c"]) for r in cat_rows}
+            raw_units_count = sum(category_counts.values())
+
+            if not filter_clauses:
+                total_count = raw_units_count
+            else:
+                total_count = int(
+                    conn.execute(
+                        f"SELECT COUNT(*) AS c {base_from}{where_extra}",
+                        base_params + filter_params,
+                    ).fetchone()["c"]
+                )
+
+            rows = conn.execute(
+                f"""SELECT u.id, u.node_id, u.category, u.rule_id, u.rule_version,
+                           u.evidence, u.conflicts, u.status,
+                           n.relative_path, n.name, n.size_bytes AS node_size_bytes,
+                           a.logical_bytes AS agg_logical_bytes,
+                           a.allocated_bytes AS agg_allocated_bytes,
+                           a.file_count AS agg_file_count,
+                           a.dir_count AS agg_dir_count
+                    {base_from}{where_extra}
+                    ORDER BY COALESCE(a.logical_bytes, n.size_bytes, 0) DESC, u.id ASC
+                    LIMIT ? OFFSET ?""",
+                base_params + filter_params + [limit, offset],
+            ).fetchall()
+
+        units = []
+        for r in rows:
+            logical = r["agg_logical_bytes"] if r["agg_logical_bytes"] is not None else r["node_size_bytes"]
+            units.append({
+                "id": r["id"],
+                "node_id": r["node_id"],
+                "name": r["name"],
+                "relative_path": r["relative_path"],
+                "category": r["category"],
+                "rule_id": r["rule_id"],
+                "rule_version": r["rule_version"],
+                "evidence": json.loads(r["evidence"]),
+                "conflicts": json.loads(r["conflicts"]),
+                "status": r["status"],
+                "logical_bytes": logical or 0,
+                "allocated_bytes": r["agg_allocated_bytes"],
+                "file_count": r["agg_file_count"],
+                "dir_count": r["agg_dir_count"],
+            })
+
+        return {
+            "units": units,
+            "total_count": total_count,
+            "raw_units_count": raw_units_count,
+            "category_counts": category_counts,
+        }
+
     def list_enriched_units(self, session_id: str, generation: int) -> list[dict]:
         """Return all active units for (session_id, generation) joined with node paths and aggregates,
         ordered by aggregate logical bytes descending then unit id ascending.
         """
-        with self._lock, self._connect() as conn:
+        with self._connect() as conn:
             rows = conn.execute(
                 """SELECT u.id, u.node_id, u.category, u.rule_id, u.rule_version,
                           u.evidence, u.conflicts, u.status,
@@ -852,7 +975,7 @@ class SpaceStore:
         relative_path: str = "",
     ) -> Optional[dict]:
         """Return recognized unit metadata for node_id (exact) or its nearest recognized ancestor."""
-        with self._lock, self._connect() as conn:
+        with self._connect() as conn:
             exact = conn.execute(
                 """SELECT u.category, u.rule_id, u.evidence, u.status, n.relative_path
                    FROM units u
@@ -910,6 +1033,7 @@ class SpaceStore:
                 "UPDATE nodes SET observation_status = 'ERROR', error = ? WHERE id = ?",
                 ((message, node_id) for node_id, message in errors.items()),
             )
+            conn.execute("COMMIT")
 
     def mark_subtree_recycled(self, session_id: str, generation: int, node_id: int) -> dict:
         """Atomically mark a confirmed MOVED_TO_TRASH node (and its active descendants) as RECYCLED,
@@ -1013,7 +1137,7 @@ class SpaceStore:
             }
 
     def get_overview(self, session_id: str, generation: int) -> dict:
-        with self._lock, self._connect() as conn:
+        with self._connect() as conn:
             root_node = conn.execute(
                 "SELECT * FROM nodes WHERE session_id = ? AND generation = ? AND parent_id IS NULL",
                 (session_id, generation)
@@ -1051,6 +1175,13 @@ class SpaceStore:
             ).fetchall()
             cat_counts = {r["category"]: r["c"] for r in cat_rows}
             unit_count = sum(cat_counts.values())
+            rec_done = conn.execute(
+                """SELECT 1 FROM jobs
+                   WHERE session_id = ? AND generation = ?
+                     AND operation = 'recognition' AND status = 'COMPLETED'
+                   LIMIT 1""",
+                (session_id, generation),
+            ).fetchone() is not None
             agg_alloc = agg["allocated_bytes"] if (agg and "allocated_bytes" in agg.keys()) else None
 
             return {
@@ -1065,7 +1196,113 @@ class SpaceStore:
                 "units_count": unit_count,
                 "unit_counts_by_category": cat_counts,
                 "metadata_errors_count": err_count,
+                "recognition_completed": rec_done,
             }
+
+    def get_latest_keep_paths_for_root(self, root_path: str) -> list[str]:
+        """Return persisted keep paths from the most recent session with the same normalized root_path."""
+        try:
+            target_norm = os.path.normcase(os.path.normpath(str(Path(root_path).resolve())))
+        except Exception:
+            target_norm = os.path.normcase(os.path.normpath(root_path))
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT s.id, s.root_path, p.keep FROM sessions s JOIN policies p ON s.id = p.session_id ORDER BY s.created_at DESC LIMIT 50"
+            ).fetchall()
+            for r in rows:
+                if os.path.normcase(os.path.normpath(r["root_path"])) == target_norm:
+                    try:
+                        parsed = json.loads(r["keep"] or "[]")
+                        if isinstance(parsed, list):
+                            return [str(x) for x in parsed if isinstance(x, str) and x.strip()]
+                    except Exception:
+                        pass
+                    return []
+        return []
+
+    def get_scan_baseline(self, root_path: str, exclude_session_id: Optional[str] = None) -> Optional[dict]:
+        """Return lightweight historical entry/byte baseline for root_path (exact or ancestor session)."""
+        try:
+            target = Path(root_path).resolve()
+        except Exception:
+            return None
+        target_norm = os.path.normcase(os.path.normpath(str(target)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, root_path FROM sessions ORDER BY created_at DESC LIMIT 40"
+            ).fetchall()
+            # 1. Exact path match from most recent completed session
+            for r in rows:
+                sid = r["id"]
+                if exclude_session_id and sid == exclude_session_id:
+                    continue
+                if os.path.normcase(os.path.normpath(r["root_path"])) != target_norm:
+                    continue
+                agg = conn.execute(
+                    """SELECT a.file_count, a.dir_count, a.logical_bytes, a.allocated_bytes
+                       FROM nodes n
+                       JOIN aggregates a ON n.id = a.node_id
+                       WHERE n.session_id = ? AND n.parent_id IS NULL
+                       ORDER BY n.generation DESC
+                       LIMIT 1""",
+                    (sid,),
+                ).fetchone()
+                if agg and (agg["file_count"] + agg["dir_count"]) > 0:
+                    return {
+                        "basis": "history",
+                        "estimated_entries": int(agg["file_count"] + agg["dir_count"]),
+                        "estimated_logical_bytes": int(agg["logical_bytes"] or 0),
+                        "estimated_allocated_bytes": int(agg["allocated_bytes"]) if agg["allocated_bytes"] is not None else None,
+                    }
+
+            # 2. Ancestor session subtree match (e.g. D:\ previously scanned, now scanning D:\app)
+            for r in rows:
+                sid = r["id"]
+                if exclude_session_id and sid == exclude_session_id:
+                    continue
+                try:
+                    sess_root = Path(r["root_path"]).resolve()
+                    rel = target.relative_to(sess_root)
+                except Exception:
+                    continue
+                rel_key = normalize_rel_key(rel.as_posix())
+                if not rel_key:
+                    continue
+                agg = conn.execute(
+                    """SELECT a.file_count, a.dir_count, a.logical_bytes, a.allocated_bytes
+                       FROM nodes n
+                       JOIN aggregates a ON n.id = a.node_id
+                       WHERE n.session_id = ? AND n.norm_path_key = ?
+                       ORDER BY n.generation DESC
+                       LIMIT 1""",
+                    (sid, rel_key),
+                ).fetchone()
+                if agg and (agg["file_count"] + agg["dir_count"]) > 0:
+                    return {
+                        "basis": "history_parent",
+                        "estimated_entries": int(agg["file_count"] + agg["dir_count"]),
+                        "estimated_logical_bytes": int(agg["logical_bytes"] or 0),
+                        "estimated_allocated_bytes": int(agg["allocated_bytes"]) if agg["allocated_bytes"] is not None else None,
+                    }
+        return None
+
+    def cleanup_unaggregated_generation(self, session_id: str, generation: int) -> None:
+        """Remove unaggregated nodes from a cancelled scan generation while keeping job audit record."""
+        with self._lock, self._connect(foreign_keys=False) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "DELETE FROM aggregates WHERE session_id = ? AND generation = ?",
+                    (session_id, generation),
+                )
+                conn.execute(
+                    "DELETE FROM nodes WHERE session_id = ? AND generation = ?",
+                    (session_id, generation),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
 
     def list_entries_page(
         self,
@@ -1110,7 +1347,7 @@ class SpaceStore:
             if clean_q:
                 # Search descendants inside the selected directory subtree
                 parent_row = None
-                with self._lock, self._connect() as pconn:
+                with self._connect() as pconn:
                     parent_row = pconn.execute(
                         "SELECT norm_path_key FROM nodes WHERE id = ? AND session_id = ? AND generation = ?",
                         (parent_id, session_id, generation),
@@ -1166,7 +1403,7 @@ class SpaceStore:
             params.append(limit + 1)
 
         sql = " ".join(query)
-        with self._lock, self._connect() as conn:
+        with self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
 
         items = []
@@ -1255,7 +1492,7 @@ class SpaceStore:
             conn.execute("COMMIT")
 
     def get_plan(self, plan_id: str) -> PlanRecord:
-        with self._lock, self._connect() as conn:
+        with self._connect() as conn:
             row = conn.execute("SELECT * FROM plans WHERE id = ?", (plan_id,)).fetchone()
             if not row:
                 raise RecordNotFound(f"计划不存在: {plan_id}")
@@ -1276,8 +1513,49 @@ class SpaceStore:
                 content_budget_bytes=budget,
             )
 
+    def list_plans_for_session(self, session_id: str, limit: int = 20) -> list[PlanRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT * FROM plans
+                   WHERE session_id = ?
+                   ORDER BY created_at DESC
+                   LIMIT ?""",
+                (session_id, max(1, min(limit, 50))),
+            ).fetchall()
+            results = []
+            for row in rows:
+                budget = row["content_budget_bytes"] if "content_budget_bytes" in row.keys() and row["content_budget_bytes"] else 8589934592
+                results.append(
+                    PlanRecord(
+                        id=row["id"],
+                        session_id=row["session_id"],
+                        generation=row["generation"],
+                        policy_revision=row["policy_revision"],
+                        authorization=row["authorization"],
+                        approval_token_hash=row["approval_token_hash"],
+                        expires_at=row["expires_at"],
+                        status=PlanStatus(row["status"]),
+                        total_items=row["total_items"],
+                        total_bytes=row["total_bytes"],
+                        created_at=row["created_at"],
+                        updated_at=row["updated_at"],
+                        content_budget_bytes=budget,
+                    )
+                )
+            return results
+
+    def count_executed_plans_by_session(self) -> dict[str, int]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT session_id, COUNT(*) AS c
+                   FROM plans
+                   WHERE status IN ('COMPLETED', 'CANCELLED', 'FAILED', 'EXECUTING')
+                   GROUP BY session_id"""
+            ).fetchall()
+            return {r["session_id"]: int(r["c"]) for r in rows}
+
     def get_plan_items(self, plan_id: str) -> list[PlanItemRecord]:
-        with self._lock, self._connect() as conn:
+        with self._connect() as conn:
             rows = conn.execute("SELECT * FROM plan_items WHERE plan_id = ? ORDER BY id ASC", (plan_id,)).fetchall()
             return [
                 PlanItemRecord(

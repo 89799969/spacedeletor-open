@@ -68,7 +68,7 @@ defineEmits(['reset-scope', 'recognize-units']);
       </div>
     </div>
 
-    <div v-if="overview.units_count === 0" class="unrecognized-strip">
+    <div v-if="overview.units_count === 0 && overview.recognition_completed === false" class="unrecognized-strip">
       <div class="unrecognized-text">
         <AppIcon name="layers" :size="13" />
         <span>当前会话已发现 {{ formatNumber(overview.total_files || 0) }} 个文件，尚未识别项目、依赖与缓存用途单元。</span>

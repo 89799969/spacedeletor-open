@@ -80,16 +80,32 @@ const effectiveFilteredUnitsTotal = computed(() => (
   props.filteredUnitsTotal != null ? props.filteredUnitsTotal : null
 ));
 
+const isInSubdir = computed(() => props.activeTab === 'dirs' && props.breadcrumbs.length > 1);
+
 const searchPlaceholder = computed(() => {
-  if (props.activeTab === 'units' && isServerUnitSearch.value) return '检索全部用途单元...';
-  if (props.activeTab !== 'units' && isServerEntrySearch.value) return '服务端检索全范围路径/文件名...';
+  if (props.activeTab === 'units' && isServerUnitSearch.value) return '搜索全部用途单元...';
+  if (props.activeTab !== 'units' && isServerEntrySearch.value) {
+    return isInSubdir.value ? '搜索当前目录及子目录...' : '搜索整个扫描范围...';
+  }
   return '筛选当前已加载项...';
 });
 
 const searchBoxTitle = computed(() => {
   if (props.activeTab === 'units' && isServerUnitSearch.value) return '在全部已识别用途单元中按路径或规则检索';
-  if (props.activeTab !== 'units' && isServerEntrySearch.value) return '在当前扫描范围内服务端检索路径或文件名（支持扩展名如 .iso / .zip）';
+  if (props.activeTab !== 'units' && isServerEntrySearch.value) {
+    return isInSubdir.value
+      ? '在当前目录及其子目录中服务端检索路径或文件名'
+      : '在整个扫描范围内服务端检索路径或文件名（支持扩展名如 .iso / .zip）';
+  }
   return '仅在前端筛选当前已加载条目，非全盘服务端搜索';
+});
+
+const emptySearchScopeLabel = computed(() => {
+  if (props.activeTab === 'units' && isServerUnitSearch.value) return '全部用途单元中';
+  if (props.activeTab !== 'units' && isServerEntrySearch.value) {
+    return isInSubdir.value ? '当前目录及子目录中' : '整个扫描范围中';
+  }
+  return '当前已加载项中';
 });
 
 const filteredUnits = computed(() => {
@@ -503,7 +519,16 @@ function handleToggleDraft(item, event) {
 
       <div v-else-if="currentRows.length === 0" class="empty-state">
         <template v-if="filterText.trim()">
-          当前已加载项中未找到匹配 "{{ filterText.trim() }}" 的记录
+          <span>{{ emptySearchScopeLabel }}未找到匹配 "{{ filterText.trim() }}" 的记录</span>
+          <button
+            v-if="isInSubdir && breadcrumbs.length > 0"
+            type="button"
+            class="sd-btn sd-btn-sm"
+            style="margin-left: 8px;"
+            @click="$emit('navigate-breadcrumb', breadcrumbs[0])"
+          >
+            改搜整个范围
+          </button>
         </template>
         <template v-else-if="activeTab === 'units'">
           当前扫描暂无识别出的用途单元，可切换到「目录浏览」或「大文件排行」查看全部文件。
@@ -546,7 +571,14 @@ function handleToggleDraft(item, event) {
               />
               <div class="name-stack">
                 <div class="row-name-line">
-                  <span class="row-name mono" :title="itemDisplayName(item)">{{ itemDisplayName(item) }}</span>
+                  <button
+                    type="button"
+                    class="row-name-btn mono"
+                    :title="`查看 ${itemDisplayName(item)} 详情`"
+                    @click.stop="handleRowClick(item)"
+                  >
+                    {{ itemDisplayName(item) }}
+                  </button>
                   <template v-if="activeTab === 'units' && item.derived_units && item.derived_units.length > 0">
                     <button
                       type="button"
@@ -999,13 +1031,34 @@ function handleToggleDraft(item, event) {
   flex-direction: column;
 }
 
-.row-name {
+.row-name,
+.row-name-btn {
   font-size: 12px;
   font-weight: 500;
   color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.row-name-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 3px;
+}
+
+.row-name-btn:hover {
+  text-decoration: underline;
+  color: var(--accent-blue);
+}
+
+.row-name-btn:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 2px;
 }
 
 .row-sub {

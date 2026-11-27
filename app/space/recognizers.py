@@ -138,15 +138,20 @@ class PurposeRecognizer:
         }
 
         total_dirs = len(dir_rows)
+        cancelled = False
         for idx, row in enumerate(dir_rows):
             if is_cancelled and is_cancelled():
+                cancelled = True
                 break
 
             while is_paused and is_paused():
                 import time
                 time.sleep(0.1)
                 if is_cancelled and is_cancelled():
+                    cancelled = True
                     break
+            if cancelled:
+                break
 
             node_id = row["id"]
             rel_path = row["relative_path"]
@@ -221,7 +226,7 @@ class PurposeRecognizer:
                 metrics["units_found"] += 1
                 if unit.category == UnitCategory.PROJECT:
                     project_boundaries.append((norm_key, node_id, rel_path, unit.rule_id))
-                elif mode == "semantic_boundary":
+                elif mode == "semantic_boundary" and unit.rule_id not in ("jvm_global_cache", "cargo_global_cache"):
                     non_project_prefixes.append(norm_key + "/")
 
             if on_progress and (idx % 200 == 0 or idx == total_dirs - 1):
@@ -232,9 +237,13 @@ class PurposeRecognizer:
                     "units_found": metrics["units_found"],
                 })
 
-        self.store.save_units_batch(recognized_units, session_id=session_id, generation=generation)
         metrics["marker_opens"] = reader.open_count
         metrics["marker_bytes_read"] = reader.total_bytes_read
+        if cancelled:
+            metrics["cancelled"] = True
+            return metrics
+
+        self.store.save_units_batch(recognized_units, session_id=session_id, generation=generation)
         if on_progress:
             on_progress({
                 "operation": "recognition",
@@ -330,6 +339,20 @@ class PurposeRecognizer:
                 status=UnitStatus.VERIFIED_IDENTITY,
             )
 
+        if d_lower == "registry" and parent_lower == ".cargo":
+            return UnitRecord(
+                id=0,
+                session_id=session_id,
+                generation=generation,
+                node_id=node_id,
+                category=UnitCategory.CACHE,
+                rule_id="cargo_cache_subdir",
+                rule_version=RECOGNITION_VERSION,
+                evidence={"cache_kind": ".cargo/registry", "layout_verified": True},
+                conflicts=[],
+                status=UnitStatus.VERIFIED_IDENTITY,
+            )
+
         if d_lower == ".cargo" and (dir_path / "registry").is_dir():
             return UnitRecord(
                 id=0,
@@ -344,6 +367,22 @@ class PurposeRecognizer:
                 status=UnitStatus.HINT,
             )
 
+        if (d_lower == "caches" and parent_lower == ".gradle") or (
+            d_lower == "repository" and parent_lower == ".m2"
+        ):
+            return UnitRecord(
+                id=0,
+                session_id=session_id,
+                generation=generation,
+                node_id=node_id,
+                category=UnitCategory.CACHE,
+                rule_id="jvm_cache_subdir",
+                rule_version=RECOGNITION_VERSION,
+                evidence={"cache_kind": f"{parent_lower}/{d_lower}", "layout_verified": True},
+                conflicts=[],
+                status=UnitStatus.VERIFIED_IDENTITY,
+            )
+
         if (d_lower == ".gradle" and (dir_path / "caches").is_dir()) or (
             d_lower == ".m2" and (dir_path / "repository").is_dir()
         ):
@@ -355,7 +394,7 @@ class PurposeRecognizer:
                 category=UnitCategory.CACHE,
                 rule_id="jvm_global_cache",
                 rule_version=RECOGNITION_VERSION,
-                evidence={"cache_kind": d_lower},
+                evidence={"cache_kind": d_lower, "sub_dir": "caches" if d_lower == ".gradle" else "repository"},
                 conflicts=[],
                 status=UnitStatus.HINT,
             )

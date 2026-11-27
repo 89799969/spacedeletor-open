@@ -26,6 +26,10 @@ const props = defineProps({
   hasActivePlan: { type: Boolean, default: false },
   showActionReview: { type: Boolean, default: false },
   connectionOk: { type: Boolean, default: true },
+  deletingSessionId: { type: String, default: null },
+  loadingSessionId: { type: String, default: null },
+  isLoadingSessions: { type: Boolean, default: false },
+  sessionsError: { type: String, default: '' },
 });
 
 const emit = defineEmits([
@@ -42,6 +46,7 @@ const emit = defineEmits([
   'load-session',
   'delete-session',
   'recognize-session',
+  'view-session-plans',
   'attach-conflict',
   'terminate-conflict',
   'refresh-env',
@@ -79,6 +84,27 @@ const recognitionProgress = computed(() => {
     };
   }
   return null;
+});
+
+const scanEstimatedProgress = computed(() => {
+  const job = props.currentJob;
+  if (!job || job.operation !== 'scan') return null;
+  const metrics = job.metrics || {};
+  const basis = metrics.estimate_basis;
+  const pct = metrics.progress_percent;
+  if (!basis || typeof pct !== 'number' || Number.isNaN(pct)) return null;
+  const clamped = Math.min(100, Math.max(0, Math.round(pct)));
+  let note = `约 ${clamped}%`;
+  if (basis === 'history' || basis === 'history_parent') {
+    note = `约 ${clamped}%（参考上次扫描）`;
+  } else if (basis === 'volume_used') {
+    note = `约 ${clamped}%（按卷已用空间估算）`;
+  } else if (basis === 'top_level_dirs') {
+    const done = Number(metrics.top_level_dirs_done || 0);
+    const total = Number(metrics.top_level_dirs_total || 0);
+    note = total > 0 ? `约 ${clamped}%（已完成 ${done}/${total} 个顶层目录）` : `约 ${clamped}%（粗略估算）`;
+  }
+  return { percent: clamped, basis, note };
 });
 
 const jobOperationLabel = computed(() => {
@@ -218,7 +244,7 @@ function confirmDeleteSession(s) {
           </span>
 
           <button
-            v-if="overview && overview.units_count === 0 && !isScanning"
+            v-if="overview && overview.units_count === 0 && overview.recognition_completed === false && !isScanning"
             type="button"
             class="sd-btn sd-btn-sm"
             @click="$emit('recognize-session', session)"
@@ -287,15 +313,15 @@ function confirmDeleteSession(s) {
       <div class="conflict-info">
         <span class="sd-badge tone-amber">后台任务运行中</span>
         <span class="conflict-text">
-          检测到任务 <code class="mono">{{ conflictJob.id }}</code>（{{ operationText(conflictJob.operation) }}）正在运行。
+          检测到有后台{{ operationText(conflictJob.operation) }}任务正在运行<template v-if="conflictJob.metrics?.current_path">（<span class="mono">{{ conflictJob.metrics.current_path }}</span>）</template>。
         </span>
       </div>
       <div class="conflict-actions">
         <button type="button" class="sd-btn sd-btn-primary sd-btn-sm" @click="$emit('attach-conflict', conflictJob)">
           连入查看进度
         </button>
-        <button type="button" class="sd-btn sd-btn-danger sd-btn-sm" @click="$emit('terminate-conflict')">
-          终止后台任务
+        <button type="button" class="sd-btn sd-btn-danger sd-btn-sm" @click="$emit('terminate-conflict', conflictJob)">
+          停止此任务
         </button>
       </div>
     </div>
@@ -354,12 +380,18 @@ function confirmDeleteSession(s) {
         </div>
       </div>
 
-      <!-- Honest Progress Track: Indeterminate unless recognition reports known dirs_total -->
+      <!-- Honest Progress Track: Determinate when recognition reports dirs_total or backend supplies credible scan estimate -->
       <div class="hud-progress-track">
         <div
           v-if="recognitionProgress"
           class="hud-progress-fill"
           :style="{ width: `${recognitionProgress.percent}%` }"
+        ></div>
+        <div
+          v-else-if="scanEstimatedProgress"
+          class="hud-progress-fill"
+          :class="{ paused: currentJob?.status === 'PAUSED', cancelling: isCancelling }"
+          :style="{ width: `${Math.max(2, scanEstimatedProgress.percent)}%` }"
         ></div>
         <div
           v-else
@@ -390,6 +422,7 @@ function confirmDeleteSession(s) {
         <div class="hud-progress-note">
           <template v-if="recognitionProgress">{{ recognitionProgress.percent }}%</template>
           <template v-else-if="isCancelling">正在停止...</template>
+          <template v-else-if="scanEstimatedProgress">{{ scanEstimatedProgress.note }}</template>
           <template v-else>总量未知 · 持续流式入库</template>
         </div>
       </div>
@@ -541,7 +574,7 @@ function confirmDeleteSession(s) {
           <div class="section-block">
             <div class="block-header">
               <span class="block-title">2. 扫描策略与隐私边界</span>
-              <span class="block-hint">扫描仅读取元数据，绝不读取文件内容或执行删除</span>
+              <span class="block-hint">先统计文件大小，再在本机读取少量项目标记判断用途；云端解释默认关闭，绝不自动执行删除</span>
             </div>
 
             <div class="modes-grid">
@@ -573,14 +606,7 @@ function confirmDeleteSession(s) {
             </div>
 
             <div class="launch-footer">
-              <label class="inline-cloud-check">
-                <input
-                  type="checkbox"
-                  :checked="cloudAuthorized"
-                  @change="$emit('update:cloudAuthorized', $event.target.checked)"
-                />
-                <span>允许在当前范围内使用云端内容理解（默认关闭，仅在主动分析/追问时发送截断样本）</span>
-              </label>
+              <span class="block-hint">云端内容理解默认关闭，扫描后如有需要可在右上角或详情页按需开启</span>
 
               <div class="launch-buttons">
                 <button v-if="hasOverview" type="button" class="sd-btn" @click="closeSelector">
@@ -600,13 +626,27 @@ function confirmDeleteSession(s) {
           </div>
 
           <!-- 3. History Sessions -->
-          <div v-if="savedSessions.length > 0" class="section-block">
+          <div v-if="savedSessions.length > 0 || sessionsError" class="section-block">
             <div class="block-header">
               <span class="block-title">历史扫描记录 ({{ savedSessions.length }})</span>
               <span class="block-hint">数据保留在本地 SQLite 中，载入后不会自动重新扫盘或启用云端授权</span>
             </div>
 
-            <div class="history-list">
+            <div v-if="sessionsError && savedSessions.length === 0" class="reuse-banner">
+              <div class="reuse-info">
+                <div class="reuse-title">
+                  <span class="sd-badge tone-amber">加载失败</span>
+                  <span>{{ sessionsError }}</span>
+                </div>
+              </div>
+              <div class="reuse-actions">
+                <button type="button" class="sd-btn sd-btn-sm" :disabled="isLoadingSessions" @click="$emit('refresh-env')">
+                  {{ isLoadingSessions ? '重试中...' : '重试加载' }}
+                </button>
+              </div>
+            </div>
+
+            <div v-if="savedSessions.length > 0" class="history-list">
               <div
                 v-for="s in savedSessions"
                 :key="s.id"
@@ -637,22 +677,43 @@ function confirmDeleteSession(s) {
                 </div>
 
                 <div class="history-actions">
-                  <button type="button" class="sd-btn sd-btn-sm" @click="handleLoadSession(s)">
-                    载入
+                  <button
+                    type="button"
+                    class="sd-btn sd-btn-sm"
+                    :disabled="deletingSessionId === s.id || loadingSessionId === s.id"
+                    @click="handleLoadSession(s)"
+                  >
+                    {{ loadingSessionId === s.id ? '载入中...' : '载入' }}
+                  </button>
+                  <button
+                    v-if="s.plans_count > 0"
+                    type="button"
+                    class="sd-btn sd-btn-sm"
+                    :disabled="deletingSessionId === s.id || loadingSessionId === s.id"
+                    @click="$emit('view-session-plans', s); closeSelector()"
+                    title="查看该会话的历史移入回收站处理回执"
+                  >
+                    处理记录 ({{ s.plans_count }})
                   </button>
                   <button
                     v-if="s.units_count === 0"
                     type="button"
                     class="sd-btn sd-btn-sm"
+                    :disabled="deletingSessionId === s.id || loadingSessionId === s.id"
                     @click="handleRecognizeSession(s)"
                   >
                     识别用途
                   </button>
                   <template v-if="confirmDeleteId === s.id">
-                    <button type="button" class="sd-btn sd-btn-danger-solid sd-btn-sm" @click="confirmDeleteSession(s)">
-                      确认删除
+                    <button
+                      type="button"
+                      class="sd-btn sd-btn-danger-solid sd-btn-sm"
+                      :disabled="deletingSessionId === s.id"
+                      @click="confirmDeleteSession(s)"
+                    >
+                      {{ deletingSessionId === s.id ? '删除中...' : '确认删除' }}
                     </button>
-                    <button type="button" class="sd-btn sd-btn-sm" @click="confirmDeleteId = null">
+                    <button type="button" class="sd-btn sd-btn-sm" :disabled="deletingSessionId === s.id" @click="confirmDeleteId = null">
                       取消
                     </button>
                   </template>
@@ -660,10 +721,11 @@ function confirmDeleteSession(s) {
                     v-else
                     type="button"
                     class="sd-btn sd-btn-danger sd-btn-sm"
+                    :disabled="deletingSessionId === s.id || loadingSessionId === s.id"
                     @click="requestDeleteSession(s.id)"
                     title="删除该历史扫描记录（不删除磁盘文件）"
                   >
-                    删除
+                    {{ deletingSessionId === s.id ? '删除中...' : '删除' }}
                   </button>
                 </div>
               </div>

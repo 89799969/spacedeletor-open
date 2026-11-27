@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import stat
 import time
 from typing import Optional
 from uuid import uuid4
@@ -125,6 +126,31 @@ class SpacePlanManager:
                 target_path = root_path / node.relative_path if node.relative_path else root_path
                 # Check protection
                 check_protection(root_path, target_path, policy.keep, policy.exclude_scan, self.runtime_dirs)
+
+                # Verify current on-disk object matches the scanned node's kind and identity (closes TOCTOU gap)
+                try:
+                    curr_st = target_path.stat(follow_symlinks=False)
+                except OSError as exc:
+                    raise Conflict(f"目标已不存在或无法访问，请重新扫描确认：{node.relative_path} ({exc})")
+
+                if node.kind == NodeKind.FILE and not stat.S_ISREG(curr_st.st_mode):
+                    raise Conflict(f"目标类型已变化（不再是普通文件），请重新扫描确认：{node.relative_path}")
+                if node.kind == NodeKind.DIR and not stat.S_ISDIR(curr_st.st_mode):
+                    raise Conflict(f"目标类型已变化（不再是目录），请重新扫描确认：{node.relative_path}")
+
+                scanned_ident = node.file_identity or {}
+                scanned_ino = scanned_ident.get("st_ino")
+                scanned_dev = scanned_ident.get("st_dev")
+                if scanned_ino:
+                    if curr_st.st_ino != scanned_ino or (scanned_dev is not None and curr_st.st_dev != scanned_dev):
+                        raise Conflict(f"对象在扫描后已被同名替换，请重新扫描并确认：{node.relative_path}")
+                elif node.kind == NodeKind.FILE:
+                    if (
+                        curr_st.st_size != node.size_bytes
+                        or abs(curr_st.st_mtime - node.mtime) > 1e-3
+                        or (node.ctime and abs(curr_st.st_ctime - node.ctime) > 1e-3)
+                    ):
+                        raise Conflict(f"文件元数据在扫描后已变化，请重新扫描并确认：{node.relative_path}")
 
                 if node.kind == NodeKind.FILE:
                     binding = verifier.bind_file(target_path)
@@ -282,9 +308,17 @@ class SpacePlanManager:
             success_count = 0
             failed_count = 0
             unknown_count = 0
+            cancelled_count = 0
+            was_cancelled = False
 
-            for it in items:
+            for idx, it in enumerate(items):
                 if is_cancelled and is_cancelled():
+                    was_cancelled = True
+                    for rem in items[idx:]:
+                        self.store.update_plan_item_status(
+                            rem.id, ItemStatus.CANCELLED, error="执行已取消，未处理此项"
+                        )
+                        cancelled_count += 1
                     break
                 target_path = Path(session.root_path) / it.relative_path if it.relative_path else Path(session.root_path)
 
@@ -373,7 +407,7 @@ class SpacePlanManager:
             except Exception:
                 pass
 
-            final_status = PlanStatus.COMPLETED
+            final_status = PlanStatus.CANCELLED if was_cancelled else PlanStatus.COMPLETED
             self.store.update_plan_status(plan_id, final_status)
 
             return {
@@ -386,6 +420,7 @@ class SpacePlanManager:
                 "items_success": success_count,
                 "items_failed": failed_count,
                 "items_unknown": unknown_count,
+                "items_cancelled": cancelled_count,
             }
 
         finally:

@@ -80,21 +80,37 @@ UNIT_RULE_EXPLANATIONS = {
         '后续执行 pip / uv 安装包时会自动重新生成。',
         'CONSIDER_CLEANUP',
     ),
+    'cargo_cache_subdir': (
+        'build_cache',
+        'Rust Cargo 全局依赖索引与源码缓存子目录（.cargo/registry）。',
+        '位于 .cargo 主目录下的标准 registry 缓存子目录，不包含个人配置或已安装二进制工具。',
+        '清理后下次编译 Rust 项目会重新联网下载依赖，不影响 .cargo/bin 工具与个人凭证。',
+        '联网状态下重新执行 cargo build 即可自动拉取恢复。',
+        'CONSIDER_CLEANUP',
+    ),
     'cargo_global_cache': (
         'build_cache',
-        'Rust Cargo 全局包索引与源码缓存目录。',
+        'Rust Cargo 工具主目录（包含 registry 缓存，也可能包含 bin 工具与个人配置）。',
         '识别到 .cargo/registry 缓存结构。',
-        '注意：若同级包含 bin 目录则内有已安装的命令行工具；清理 registry/git 缓存仅会使下次编译重新拉取依赖。',
-        'Cargo 编译时可从 crates.io 重新下载源码与索引；若删除了 bin 工具则需 cargo install 重装。',
+        '注意：该主目录可能包含个人配置（credentials / config.toml）与已安装命令行工具（bin），建议优先只清理 .cargo/registry 子目录。',
+        'registry 缓存可重新下载；若删除了配置文件或 bin 工具需手工恢复或 cargo install 重装。',
         'NEEDS_REVIEW',
+    ),
+    'jvm_cache_subdir': (
+        'build_cache',
+        'Java / Kotlin（Gradle 或 Maven）全局依赖缓存子目录。',
+        '位于 .gradle/caches 或 .m2/repository 的已验证依赖缓存子目录，不包含主目录中的个人配置文件。',
+        '清理后下次编译相关 Java/Android 项目需要重新联网下载依赖包，首次构建会变慢；不会删除 gradle.properties 或 settings.xml。',
+        '联网状态下重新执行 Gradle / Maven 构建即可拉取恢复（私有内网包请先确认仓库可达）。',
+        'CONSIDER_CLEANUP',
     ),
     'jvm_global_cache': (
         'build_cache',
-        'Java / Kotlin（Gradle 或 Maven）全局依赖仓库缓存。',
-        '识别到 .gradle/caches 或 .m2/repository 结构。',
-        '清理后下次编译相关 Java/Android 项目需要重新联网下载大量依赖包，首次构建会明显变慢。',
-        '联网状态下重新执行 Gradle / Maven 构建即可拉取恢复（私有内网包请先确认仓库可达）。',
-        'CONSIDER_CLEANUP',
+        'Java / Kotlin（Gradle 或 Maven）工具主目录（内含依赖缓存，也可能包含个人配置文件）。',
+        '识别到 .gradle/caches 或 .m2/repository 子目录。',
+        '注意：工具主目录常包含 gradle.properties、settings.xml、密钥或自定义脚本，不建议整目录删除；建议只清理下方的 caches / repository 子目录。',
+        '依赖缓存可重新下载，但个人配置文件误删仅能从回收站还原。',
+        'NEEDS_REVIEW',
     ),
     'hf_model_cache': (
         'build_cache',
@@ -673,7 +689,7 @@ def inspect_node(store, session_id: str, node_id: int, runtime_dirs=()) -> dict:
             recovery='下次运行项目或执行构建命令时可重新生成。',
             recommendation='CONSIDER_CLEANUP' if (is_tool_cache or manifest_names) else 'NEEDS_REVIEW',
         )
-    elif suffix == '.log':
+    elif node.kind == NodeKind.FILE and suffix == '.log':
         result.update(
             category='log',
             summary='程序运行产生的纯文本日志文件，可通过下方样本查看具体报错或运行记录。',
@@ -686,7 +702,7 @@ def inspect_node(store, session_id: str, node_id: int, runtime_dirs=()) -> dict:
             lines = result['previews'][0]['text'].splitlines()
             errors = sum(any(word in line.lower() for word in ('error', 'exception', 'fatal', '错误')) for line in lines)
             fact(f'开头样本共 {len(lines)} 行，其中 {errors} 行包含错误关键词；不是全文件错误率。')
-    elif suffix in {'.dmp', '.hdmp', '.mdmp', '.tmp', '.temp', '.bak', '.old'}:
+    elif node.kind == NodeKind.FILE and suffix in {'.dmp', '.hdmp', '.mdmp', '.tmp', '.temp', '.bak', '.old'}:
         is_backup = suffix in {'.bak', '.old'}
         result.update(
             category='binary' if suffix in {'.dmp', '.hdmp', '.mdmp'} else 'unknown',
@@ -704,7 +720,7 @@ def inspect_node(store, session_id: str, node_id: int, runtime_dirs=()) -> dict:
             recovery='删除后无法自动重建，仅能从系统回收站还原。',
             recommendation='NEEDS_REVIEW' if is_backup else 'CONSIDER_CLEANUP',
         )
-    elif suffix in {'.safetensors', '.gguf', '.ckpt', '.onnx', '.pt', '.pth'}:
+    elif node.kind == NodeKind.FILE and suffix in {'.safetensors', '.gguf', '.ckpt', '.onnx', '.pt', '.pth'}:
         result.update(
             category='binary',
             summary=f'体积为 {size_str} 的 AI 模型权重文件（{suffix}）。',
@@ -713,7 +729,7 @@ def inspect_node(store, session_id: str, node_id: int, runtime_dirs=()) -> dict:
             recovery='公开模型可从 Hugging Face / ModelScope 重新下载；自训练模型无备份则仅能从回收站找回。',
             recommendation='NEEDS_REVIEW',
         )
-    elif suffix in {'.iso', '.img', '.vhdx', '.vmdk', '.vdi', '.ova'}:
+    elif node.kind == NodeKind.FILE and suffix in {'.iso', '.img', '.vhdx', '.vmdk', '.vdi', '.ova'}:
         is_vm = suffix in {'.vhdx', '.vmdk', '.vdi'}
         result.update(
             category='binary',

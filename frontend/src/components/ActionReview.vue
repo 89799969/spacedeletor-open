@@ -8,6 +8,7 @@ import { captureActiveElement, focusDialogContainer, restoreFocus, trapDialogTab
 const props = defineProps({
   visible: { type: Boolean, default: false },
   plan: { type: Object, default: null },
+  rootPath: { type: String, default: '' },
   isExecuting: { type: Boolean, default: false },
   receipts: { type: Array, default: () => [] },
   executionSummary: { type: Object, default: null },
@@ -150,6 +151,10 @@ function receiptMeta(status) {
         <!-- Plan Summary Box -->
         <div v-if="plan" class="plan-summary-box">
           <div class="plan-grid">
+            <div v-if="plan.root_path || rootPath" class="plan-item plan-item-wide">
+              <span class="item-label">目标扫描根目录（所在磁盘）</span>
+              <span class="item-val mono">{{ plan.root_path || rootPath }}</span>
+            </div>
             <div class="plan-item">
               <span class="item-label">计划条目数</span>
               <span class="item-val mono tabular-nums">{{ plan.total_items != null ? plan.total_items : (plan.items ? plan.items.length : 0) }} 项</span>
@@ -290,6 +295,7 @@ function receiptMeta(status) {
               <span class="text-success">成功：{{ executionSummary.items_success || 0 }} 项</span>
               <span v-if="executionSummary.items_failed" class="text-danger">失败：{{ executionSummary.items_failed }} 项</span>
               <span v-if="executionSummary.items_unknown" class="text-warning">未确定：{{ executionSummary.items_unknown }} 项</span>
+              <span v-if="executionSummary.items_cancelled" class="text-muted">已取消：{{ executionSummary.items_cancelled }} 项</span>
             </div>
           </div>
         </div>
@@ -298,7 +304,7 @@ function receiptMeta(status) {
         <div v-if="!isExecuted && !executionRecoveryPending && !missingApprovalToken && !isPlanInactive" class="confirm-check-row">
           <label class="checkbox-label">
             <input type="checkbox" v-model="confirmChecked" :disabled="isExecuting" />
-            <span>我已核对上述对象清单、影响及未知项，确认将其移入 Windows 系统回收站。</span>
+            <span>我已核对上述目标目录、待移入清单及体积，确认将其移入 Windows 系统回收站。</span>
           </label>
         </div>
       </div>

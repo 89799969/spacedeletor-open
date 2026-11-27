@@ -20,7 +20,7 @@ from app.space.store import SpaceStore
 class SpaceJobManager:
     """Manages asynchronous background jobs for space scanning, recognition, and execution."""
 
-    def __init__(self, store: SpaceStore, max_concurrent_scans: int = 2):
+    def __init__(self, store: SpaceStore, max_concurrent_scans: int = 1):
         self.store = store
         self.max_concurrent_scans = max_concurrent_scans
         self._lock = threading.Lock()
@@ -110,8 +110,12 @@ class SpaceJobManager:
                     if "on_progress" in sig.parameters:
                         kwargs["on_progress"] = on_progress
                     result_metrics = target_fn(**kwargs)
-                    job.status = JobStatus.COMPLETED
                     job.metrics = result_metrics or {}
+                    if cancel_evt.is_set():
+                        job.status = JobStatus.CANCELLED
+                        job.error = {"code": "CANCELLED", "message": "任务已取消"}
+                    else:
+                        job.status = JobStatus.COMPLETED
                 except Exception as exc:
                     if cancel_evt.is_set():
                         job.status = JobStatus.CANCELLED

@@ -254,7 +254,7 @@ export class SpaceApi {
   }
 
   async deleteSession(sessionId) {
-    return this._request(`/sessions/${sessionId}`, 'DELETE');
+    return this._request(`/sessions/${sessionId}`, 'DELETE', null, 30000);
   }
 
   async createSession(requestId, rootPath, goalBytes = null) {
@@ -422,6 +422,10 @@ export class SpaceApi {
       budget_gib: budgetGib,
       background,
     }, 30000);
+  }
+
+  async listSessionPlans(sessionId, limit = 20) {
+    return this._request(`/sessions/${sessionId}/plans?limit=${limit}`);
   }
 
   async getPlan(planId) {
