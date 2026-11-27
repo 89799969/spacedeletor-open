@@ -72,11 +72,14 @@ def main():
             with log.open('wb') as stream:
                 process=subprocess.run(argv,cwd=cwd,env=environment,stdout=stream,stderr=subprocess.STDOUT,timeout=timeout)
             result.update(returncode=process.returncode,status='PASSED' if process.returncode==0 else 'FAILED')
-        except (OSError,subprocess.TimeoutExpired) as exc:
+        except subprocess.TimeoutExpired:
+            result['error']=f'Timed out after {timeout} seconds'
+        except OSError as exc:
             result['error']=redact(str(exc))
         result['seconds']=time.monotonic()-began
         steps.append(result)
-        print(name+': '+result['status'],flush=True)
+        detail=f" ({result['error']})" if 'error' in result else ''
+        print(name+': '+result['status']+detail,flush=True)
     node=shutil.which('node')
     npm=shutil.which('npm.cmd' if os.name=='nt' else 'npm')
     run('dependency-check',[sys.executable,'-B','-m','pip','check'])
@@ -85,7 +88,8 @@ def main():
     if npm:run('frontend-build',[npm,'run','build'],ROOT/'frontend')
     else:steps.append({'name':'frontend-build','status':'FAILED','error':'npm is unavailable'})
     if steps[-1]['status']=='PASSED':
-        run('backend',[sys.executable,'-B','-m','pytest','-q','--junitxml='+str(output/'backend.xml')])
+        # The full suite includes multi-GiB fixtures and real backend subprocesses.
+        run('backend',[sys.executable,'-B','-m','pytest','-q','--junitxml='+str(output/'backend.xml')],timeout=300)
     else:steps.append({'name':'backend','status':'SKIPPED','reason':'Frontend build prerequisite failed'})
     if node:
         environment['SPACEDELETOR_E2E_PYTHON'] = sys.executable
