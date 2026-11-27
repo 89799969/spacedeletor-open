@@ -12,6 +12,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
 import { parse as parseSfc } from '@vue/compiler-sfc';
 import { parse as parseJs } from '@babel/parser';
 import * as vue from 'vue';
@@ -80,7 +84,7 @@ function createExplorerInstance({
   const instantiate = new Function(
     'deps', 'defineProps', 'localStorage', 'sessionStorage', 'window', 'setInterval', 'clearInterval',
     'const { ' + names.join(', ') + ' } = deps;\n' + setup +
-    '\nreturn { session, overview, activePlan, draftItems, errorMessage, statusMessage, executionReceipts, executionSummary, showActionReview, selectedNode, selectedNodeDetails, cloudAuthorized, loadExistingSession, createPreviewPlan, handleExecutePlan };'
+    '\nreturn { session, overview, activePlan, draftItems, errorMessage, statusMessage, executionReceipts, executionSummary, showActionReview, selectedNode, selectedNodeDetails, cloudAuthorized, loadExistingSession, createPreviewPlan, handleExecutePlan, toggleDraft, cancelScan, currentJob, isPreparingPlan, isCancelling, activeUnresolvedList, previewBudgetIssue, retryPreviewWithMoreBudget };'
   );
 
   const state = instantiate(
@@ -95,6 +99,269 @@ function createExplorerInstance({
 
   return { state, mounted, values, storage };
 }
+
+test('Preview releases the spinner after three failed status reads and retains GET recovery', async () => {
+  let reads = 0;
+  let submissions = 0;
+  const { state, values } = createExplorerInstance({ fetcher: async (url, options) => {
+    if (url.endsWith('/session')) return Response.json({ session_token: 'test-token' });
+    if (url.endsWith('/preview-jobs') && options.method === 'POST') {
+      submissions++;
+      return Response.json({ id: 'job_preview', status: 'QUEUED', operation: 'preview' }, { status: 202 });
+    }
+    if (url.endsWith('/jobs/job_preview')) {
+      reads++;
+      return Response.json({}, { status: 503 });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  } });
+  state.session.value = { id: 'sess_preview' };
+  state.draftItems.value = [{ id: 1, status: 'VALID' }];
+  await state.createPreviewPlan();
+  assert.equal(reads, 3);
+  assert.equal(submissions, 1);
+  assert.equal(state.isPreparingPlan.value, false);
+  assert.equal(state.currentJob.value, null);
+  assert.match(state.errorMessage.value, /连续查询核验状态失败/);
+  assert.equal(state.activeUnresolvedList.value[0].op, 'preview');
+  assert.equal(JSON.parse(values.get('space_rec_preview')).jobId, 'job_preview');
+});
+
+test('Preview offers one explicit byte-budget retry for the same selection and restores the default on the next plan', async () => {
+  const budgets = [];
+  const gib = 1024 ** 3;
+  const { state } = createExplorerInstance({ fetcher: async (url, options) => {
+    if (url.endsWith('/session')) return Response.json({ session_token: 'test-token' });
+    if (url.endsWith('/preview-jobs')) {
+      budgets.push(JSON.parse(options.body).budget_gib);
+      return Response.json({ id: `job_${budgets.length}`, status: 'QUEUED', operation: 'preview' });
+    }
+    if (url.endsWith('/jobs/job_1')) return Response.json({ id: 'job_1', status: 'FAILED', error: {
+      code: 'CONTENT_BYTE_BUDGET_EXCEEDED', limit_bytes: 8 * gib, minimum_bytes: 9 * gib,
+    } });
+    if (url.endsWith('/jobs/job_2')) return Response.json({ id: 'job_2', status: 'COMPLETED', metrics: { plan_id: 'p1' } });
+    if (url.endsWith('/plans/p1')) return Response.json({ id: 'p1', status: 'DRAFT', content_budget_bytes: 32 * gib });
+    if (url.endsWith('/jobs/job_3')) return Response.json({ id: 'job_3', status: 'FAILED', error: {
+      code: 'INTERNAL_ERROR', message: '内容核验超时',
+    } });
+    throw new Error(`Unexpected request: ${url}`);
+  } });
+  state.session.value = { id: 'sess_preview' };
+  const original = [{ id: 2, status: 'VALID' }];
+  state.draftItems.value = original;
+  await state.createPreviewPlan();
+  assert.equal(state.previewBudgetIssue.value.retryGib, 32);
+  state.draftItems.value = [{ id: 3, status: 'VALID' }];
+  assert.equal(state.previewBudgetIssue.value, null);
+  await state.retryPreviewWithMoreBudget();
+  assert.deepEqual(budgets, [null]);
+  state.draftItems.value = original;
+  await state.retryPreviewWithMoreBudget();
+  assert.equal(state.activePlan.value.content_budget_bytes, 32 * gib);
+  assert.equal(state.previewBudgetIssue.value, null);
+  await state.createPreviewPlan();
+  assert.deepEqual(budgets, [null, 32, null]);
+  assert.equal(state.previewBudgetIssue.value, null);
+  assert.match(state.errorMessage.value, /内容核验超时/);
+});
+
+const e2ePython = process.env.SPACEDELETOR_E2E_PYTHON;
+
+test('Desktop backend over HTTP: metadata preview, stale subtree protection, and simulated recycle', {
+  skip: !e2ePython && 'Set SPACEDELETOR_E2E_PYTHON to a Python with runtime dependencies',
+  timeout: 60_000,
+}, async t => {
+  const repo = path.resolve(__dirname, '../..');
+  const runs = path.join(repo, '.runtime', 'preview-http-e2e');
+  fs.mkdirSync(runs, { recursive: true });
+  const run = fs.mkdtempSync(path.join(runs, 'run-'));
+  let backend;
+  let exited;
+  t.after(async () => {
+    if (backend) {
+      backend.stdin.end();
+      if (!await Promise.race([exited.then(() => true), delay(5000, false, { ref: false })])) {
+        backend.kill();
+        await exited;
+      }
+    }
+    const fixtureRun = fs.realpathSync(run);
+    assert.equal(path.dirname(fixtureRun), fs.realpathSync(runs));
+    fs.rmSync(fixtureRun, { recursive: true });
+  });
+  const fixture = path.join(run, 'fixture');
+  const gib = 1024 ** 3;
+  execFileSync(e2ePython, ['-c', String.raw`
+from pathlib import Path
+import os
+import sys
+root = Path(sys.argv[1])
+for name, size in [("over/a.bin", int(4.39 * 1024**3)), ("over/b.bin", int(4.39 * 1024**3)), ("cancel/a.bin", 4 * 1024**3)]:
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as f:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            from msvcrt import get_osfhandle
+            returned = wintypes.DWORD()
+            ioctl = ctypes.WinDLL("kernel32", use_last_error=True).DeviceIoControl
+            if not ioctl(wintypes.HANDLE(get_osfhandle(f.fileno())), 0x900C4, None, 0, None, 0, ctypes.byref(returned), None):
+                raise ctypes.WinError(ctypes.get_last_error())
+        f.seek(size - 1)
+        f.write(b"x")
+for index in range(512):
+    path = root / "regular" / f"part-{index // 64}" / f"file-{index}.bin"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x" * 65536)
+`, fixture], { cwd: repo, windowsHide: true, timeout: 10_000 });
+
+  backend = spawn(e2ePython, ['-B', path.join(repo, 'desktop_entry.py'), '--data-dir', path.join(run, 'data')], {
+    cwd: repo, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stderr = '';
+  backend.stderr.on('data', chunk => { stderr += chunk.toString(); });
+  exited = once(backend, 'exit');
+  const stdout = createInterface({ input: backend.stdout });
+  const [line] = await Promise.race([
+    once(stdout, 'line'),
+    exited.then(() => { throw new Error(`Desktop backend exited: ${stderr}`); }),
+    delay(10_000, null, { ref: false }).then(() => { throw new Error(`Desktop backend startup timed out: ${stderr}`); }),
+  ]);
+  const local = new URL(JSON.parse(line).base_url).origin;
+  const requests = [];
+  const fetcher = async (url, options) => {
+    const start = performance.now();
+    const resp = await fetch(new URL(url, local), {
+      ...options, headers: { ...options.headers, Origin: 'http://tauri.localhost' },
+    });
+    if (/(\/preview-jobs|\/jobs\/job_preview_[^/]+(?:\/cancel)?)$/.test(url)) {
+      requests.push({ url, method: options.method, code: resp.status, body: await resp.clone().json(),
+        elapsed: performance.now() - start });
+    }
+    return resp;
+  };
+  const api = new SpaceApi({ base: '/api/v1/space', fetcher });
+  const { state, values } = createExplorerInstance({ fetcher });
+
+  async function until(readResult, label) {
+    const deadline = performance.now() + 10_000;
+    do {
+      const result = await readResult();
+      if (result) return result;
+      await delay(20);
+    } while (performance.now() < deadline);
+    assert.fail(`Timed out waiting for ${label}`);
+  }
+
+  const { volumes } = await api.listVolumes();
+  assert.ok(volumes.some(volume => volume.supported));
+  const session = await api.createSession('fixture-session', fixture);
+  const scan = await api.startScanJob(session.id, 'fixture-scan');
+  await until(async () => {
+    const job = await api.getJob(scan.id);
+    assert.notEqual(job.status, 'FAILED', JSON.stringify(job.error));
+    return job.status === 'COMPLETED';
+  }, 'fixture scan');
+  await state.loadExistingSession(session);
+  const overview = state.overview.value;
+  const { items } = await api.listEntries(session.id, { parentId: overview.root_node_id, kind: 'dir' });
+  const [over, cancel, regular] = ['over', 'cancel', 'regular'].map(name => items.find(item => item.name === name));
+  assert.ok(over.size_bytes > 8 * gib);
+  await state.toggleDraft(over);
+  const overStart = performance.now();
+  await state.createPreviewPlan(8);
+  const overElapsed = performance.now() - overStart;
+  const failed = requests.find(r => r.body.status === 'FAILED');
+  assert.equal(failed.body.error.code, 'CONTENT_BYTE_BUDGET_EXCEEDED');
+  assert.equal(state.previewBudgetIssue.value.limitBytes, 8 * gib);
+  assert.ok(state.previewBudgetIssue.value.minimumBytes > 8 * gib);
+  assert.equal(state.previewBudgetIssue.value.retryGib, 32);
+  assert.equal(failed.body.metrics.bytes_read, 0);
+  assert.ok(overElapsed < 5000, `Budget rejection took ${overElapsed} ms`);
+  assert.deepEqual((await api.listSessionPlans(session.id)).plans, []);
+
+  async function executeFixturePlan(plan, request, beforeExecution = () => {}) {
+    const approved = await api.approvePlan(plan.id, {
+      requestId: `${request}-approve`, expectedRevision: plan.policy_revision,
+    });
+    beforeExecution();
+    const submitted = await api.executePlan(plan.id, {
+      requestId: `${request}-execute`, approvalToken: approved.approval_token,
+      expectedRevision: plan.policy_revision, simulateRecycler: true, background: true,
+    });
+    await until(async () => {
+      const job = await api.getJob(submitted.id);
+      assert.notEqual(job.status, 'FAILED', JSON.stringify(job.error));
+      return job.status === 'COMPLETED';
+    }, 'fixture recycle execution');
+    return api.getPlan(plan.id);
+  }
+
+  const largeStart = performance.now();
+  await state.createPreviewPlan();
+  const largeElapsed = performance.now() - largeStart;
+  const largePlan = state.activePlan.value;
+  assert.equal(largePlan.verification_mode, 'metadata');
+  assert.equal(largePlan.content_budget_bytes, 0);
+  assert.equal(largePlan.total_bytes, over.size_bytes);
+  assert.equal(state.previewBudgetIssue.value, null);
+  const changedFile = path.join(fixture, 'over', 'a.bin');
+  const stalePlan = await executeFixturePlan(largePlan, 'changed-directory', () => {
+    const before = fs.statSync(changedFile);
+    fs.utimesSync(changedFile, before.atime, new Date(before.mtimeMs + 10_000));
+  });
+  assert.equal(stalePlan.items[0].status, 'STALE');
+  assert.match(stalePlan.items[0].error, /目录子项|目录在核验期间/);
+  assert.equal(fs.existsSync(changedFile), true);
+
+  await state.toggleDraft(over);
+  await state.toggleDraft(cancel);
+  assert.equal(state.previewBudgetIssue.value, null);
+  const pending = state.createPreviewPlan(8);
+  const observed = await until(() => {
+    const job = state.currentJob.value;
+    return job?.status === 'RUNNING' && job.metrics?.stage === 'hashing' && job.metrics.bytes_read > 0 && job;
+  }, 'live hashing progress');
+  const cancelStart = performance.now();
+  await state.cancelScan();
+  const ackElapsed = performance.now() - cancelStart;
+  await pending;
+  const cancelElapsed = performance.now() - cancelStart;
+  const ack = requests.find(r => r.url.endsWith('/cancel'));
+  assert.equal(ack.code, 200);
+  assert.match(ack.body.status, /^(CANCELLING|CANCELLED)$/);
+  assert.equal(requests.find(r => r.body.id === observed.id && r.body.status === 'CANCELLED').code, 200);
+  assert.ok(cancelElapsed < 5000, `Cancellation took ${cancelElapsed} ms`);
+  assert.equal(state.isPreparingPlan.value, false);
+  assert.equal(state.isCancelling.value, false);
+  assert.equal(state.currentJob.value, null);
+  assert.equal(state.statusMessage.value, '计划核验已取消。');
+  assert.equal(values.has('space_rec_preview'), false);
+  assert.deepEqual((await api.listSessionPlans(session.id)).plans.map(plan => plan.id), [largePlan.id]);
+
+  await state.toggleDraft(cancel);
+  await state.toggleDraft(regular);
+  const hashStart = performance.now();
+  await state.createPreviewPlan(8);
+  const hashElapsed = performance.now() - hashStart;
+  assert.equal(state.activePlan.value.verification_mode, 'content_hash');
+
+  const completeStart = performance.now();
+  await state.createPreviewPlan();
+  const completeElapsed = performance.now() - completeStart;
+  assert.equal(state.errorMessage.value, '');
+  assert.equal(state.activePlan.value.status, 'DRAFT');
+  assert.equal(state.activePlan.value.verification_mode, 'metadata');
+  assert.equal(state.activePlan.value.total_bytes, 512 * 65536);
+  assert.equal(state.showActionReview.value, true);
+  assert.equal(requests.filter(r => r.url.endsWith('/preview-jobs') && r.code === 202).length, 5);
+  const recycled = await executeFixturePlan(state.activePlan.value, 'unchanged-directory');
+  assert.equal(recycled.items[0].status, 'MOVED_TO_TRASH');
+  assert.equal(fs.existsSync(path.join(fixture, 'regular')), false);
+  assert.equal(fs.existsSync(recycled.items[0].receipt.destination), true);
+  t.diagnostic(`8.78 GiB metadata preview ${largeElapsed.toFixed(0)} ms; same 512-file sample hashed preview ${hashElapsed.toFixed(0)} ms, metadata preview ${completeElapsed.toFixed(0)} ms; cancellation acknowledged ${ackElapsed.toFixed(0)} ms, terminal ${cancelElapsed.toFixed(0)} ms`);
+});
 
 test('SpaceApi.getJobByRequest sends session headers and formats query correctly', async () => {
   const calls = [];

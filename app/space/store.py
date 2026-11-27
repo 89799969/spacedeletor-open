@@ -41,10 +41,12 @@ class SpaceStore:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self._local = threading.local()
+        self._conns_lock = threading.Lock()
+        self._tracked_conns: set[sqlite3.Connection] = set()
         self._init_db()
 
-    @contextmanager
-    def _connect(self, *, foreign_keys: bool = True, wal: bool = False) -> Iterator[sqlite3.Connection]:
+    def _open_raw_connection(self, *, foreign_keys: bool = True, wal: bool = False) -> sqlite3.Connection:
         conn = sqlite3.connect(
             str(self.db_path),
             timeout=30.0,
@@ -52,12 +54,45 @@ class SpaceStore:
             isolation_level=None,  # autocommit mode, explicit transactions
         )
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 30000")
+        if wal:
+            conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA cache_size = -16000")
+        conn.execute("PRAGMA temp_store = MEMORY")
         try:
-            conn.execute("PRAGMA busy_timeout = 30000")
-            if wal:
-                conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("PRAGMA synchronous = NORMAL")
-            conn.execute("PRAGMA foreign_keys = ON" if foreign_keys else "PRAGMA foreign_keys = OFF")
+            conn.execute("PRAGMA mmap_size = 134217728")
+        except Exception:
+            pass
+        conn.execute("PRAGMA foreign_keys = ON" if foreign_keys else "PRAGMA foreign_keys = OFF")
+        return conn
+
+    def close(self) -> None:
+        """Close all thread-local cached SQLite read connections."""
+        with self._conns_lock:
+            conns = list(self._tracked_conns)
+            self._tracked_conns.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self._local = threading.local()
+
+    @contextmanager
+    def _connect(self, *, foreign_keys: bool = True, wal: bool = False, readonly: bool = False) -> Iterator[sqlite3.Connection]:
+        if readonly and foreign_keys and not wal:
+            conn = getattr(self._local, "read_conn", None)
+            if conn is None:
+                conn = self._open_raw_connection(foreign_keys=True, wal=False)
+                self._local.read_conn = conn
+                with self._conns_lock:
+                    self._tracked_conns.add(conn)
+            yield conn
+            return
+
+        conn = self._open_raw_connection(foreign_keys=foreign_keys, wal=wal)
+        try:
             with conn:
                 yield conn
         finally:
@@ -233,11 +268,14 @@ class SpaceStore:
             """)
             # Safe additive migrations for existing databases
             for ddl in (
+                "ALTER TABLE sessions ADD COLUMN deleted_at TEXT",
                 "ALTER TABLE nodes ADD COLUMN allocated_bytes INTEGER",
                 "ALTER TABLE aggregates ADD COLUMN allocated_bytes INTEGER",
                 "CREATE INDEX IF NOT EXISTS idx_units_cat ON units(session_id, generation, category, node_id)",
                 "CREATE INDEX IF NOT EXISTS idx_nodes_errors ON nodes(session_id, generation) WHERE error IS NOT NULL",
-                "CREATE INDEX IF NOT EXISTS idx_nodes_parent_id ON nodes(parent_id)",
+                "CREATE INDEX IF NOT EXISTS idx_nodes_file_mtime ON nodes(session_id, generation, mtime ASC, id ASC) WHERE kind = 'file'",
+                "CREATE INDEX IF NOT EXISTS idx_nodes_file_size ON nodes(session_id, generation, size_bytes DESC, id ASC) WHERE kind = 'file'",
+                "DROP INDEX IF EXISTS idx_nodes_parent_id",
                 "CREATE INDEX IF NOT EXISTS idx_units_node_id ON units(node_id)",
                 "CREATE INDEX IF NOT EXISTS idx_plan_items_node_id ON plan_items(node_id)",
                 "CREATE INDEX IF NOT EXISTS idx_user_decisions_session ON user_decisions(session_id)",
@@ -440,7 +478,10 @@ class SpaceStore:
 
     def get_session(self, session_id: str) -> Session:
         with self._connect() as conn:
-            row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM sessions WHERE id = ? AND deleted_at IS NULL",
+                (session_id,),
+            ).fetchone()
             if not row:
                 raise RecordNotFound(f"会话不存在: {session_id}")
             return Session(
@@ -456,7 +497,9 @@ class SpaceStore:
 
     def list_sessions(self) -> list[Session]:
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM sessions ORDER BY created_at DESC").fetchall()
+            rows = conn.execute(
+                "SELECT * FROM sessions WHERE deleted_at IS NULL ORDER BY created_at DESC"
+            ).fetchall()
             return [
                 Session(
                     id=row["id"],
@@ -470,6 +513,81 @@ class SpaceStore:
                 )
                 for row in rows
             ]
+
+    def mark_session_deleted(self, session_id: str) -> None:
+        """Instant O(1) soft-delete so HTTP DELETE returns in milliseconds; background worker purges rows."""
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
+                "UPDATE sessions SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+                (now_iso, now_iso, session_id),
+            )
+            conn.execute("COMMIT")
+            if cur.rowcount == 0:
+                raise RecordNotFound(f"会话不存在: {session_id}")
+
+    def has_pending_deleted_sessions(self) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM sessions WHERE deleted_at IS NOT NULL LIMIT 1"
+            ).fetchone()
+            return row is not None
+
+    def purge_deleted_session_chunk(self, batch_size: int = 15000) -> bool:
+        """Delete one bounded chunk of a soft-deleted session. Returns True if more work remains."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM sessions WHERE deleted_at IS NOT NULL ORDER BY deleted_at ASC LIMIT 1"
+            ).fetchone()
+        if not row:
+            return False
+        session_id = row["id"]
+        with self._lock, self._connect(foreign_keys=False) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                # 1. Small metadata tables (fast)
+                conn.execute("DELETE FROM plan_items WHERE plan_id IN (SELECT id FROM plans WHERE session_id = ?)", (session_id,))
+                conn.execute("DELETE FROM plans WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM policies WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM units WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM session_drafts WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM analysis_results WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM user_decisions WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM jobs WHERE session_id = ?", (session_id,))
+
+                # 2. Chunked delete of aggregates
+                agg_cur = conn.execute(
+                    "DELETE FROM aggregates WHERE node_id IN (SELECT node_id FROM aggregates WHERE session_id = ? LIMIT ?)",
+                    (session_id, batch_size),
+                )
+                if agg_cur.rowcount >= batch_size:
+                    conn.execute("COMMIT")
+                    return True
+
+                # 3. Chunked delete of nodes (avoids giant WAL transactions on 1.8M+ row sessions)
+                node_cur = conn.execute(
+                    "DELETE FROM nodes WHERE id IN (SELECT id FROM nodes WHERE session_id = ? LIMIT ?)",
+                    (session_id, batch_size),
+                )
+                if node_cur.rowcount >= batch_size:
+                    conn.execute("COMMIT")
+                    return True
+
+                # 4. Finalize session row once all children are gone
+                conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        more = self.has_pending_deleted_sessions()
+        if not more:
+            try:
+                with self._lock, self._connect() as ck_conn:
+                    ck_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except Exception:
+                pass
+        return more
 
     def delete_session(self, session_id: str) -> None:
         # Disable per-row FK cascade scans during full-session drop; we explicitly
@@ -535,23 +653,27 @@ class SpaceStore:
     # Job operations
     def save_job(self, job: JobRecord) -> None:
         with self._lock, self._connect() as conn:
-            conn.execute(
-                """INSERT OR REPLACE INTO jobs (id, request_id, session_id, operation, payload_digest, generation, status, metrics, timestamps, error, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    job.id,
-                    job.request_id,
-                    job.session_id,
-                    job.operation,
-                    job.payload_digest,
-                    job.generation,
-                    job.status.value,
-                    json.dumps(job.metrics),
-                    json.dumps(job.timestamps),
-                    json.dumps(job.error) if job.error else None,
-                    time.time(),
-                )
+            self._write_job(conn, job)
+
+    @staticmethod
+    def _write_job(conn: sqlite3.Connection, job: JobRecord) -> None:
+        conn.execute(
+            """INSERT OR REPLACE INTO jobs (id, request_id, session_id, operation, payload_digest, generation, status, metrics, timestamps, error, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                job.id,
+                job.request_id,
+                job.session_id,
+                job.operation,
+                job.payload_digest,
+                job.generation,
+                job.status.value,
+                json.dumps(job.metrics),
+                json.dumps(job.timestamps),
+                json.dumps(job.error) if job.error else None,
+                time.time(),
             )
+        )
 
     def get_job(self, job_id: str) -> JobRecord:
         with self._connect() as conn:
@@ -570,6 +692,10 @@ class SpaceStore:
                 timestamps=json.loads(row["timestamps"]),
                 error=json.loads(row["error"]) if row["error"] else None,
             )
+
+    def update_job_metrics(self, job_id: str, metrics: dict) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("UPDATE jobs SET metrics = ? WHERE id = ?", (json.dumps(metrics), job_id))
 
     def find_job_by_request(self, session_id: str, request_id: str) -> Optional[JobRecord]:
         with self._connect() as conn:
@@ -654,8 +780,35 @@ class SpaceStore:
                 )
             conn.execute("COMMIT")
 
+    def get_nodes_with_aggregates_by_ids(self, node_ids: list[int]) -> dict[int, dict]:
+        """Batch fetch nodes and their directory aggregates in a single query."""
+        if not node_ids:
+            return {}
+        out: dict[int, dict] = {}
+        with self._connect(readonly=True) as conn:
+            for i in range(0, len(node_ids), 500):
+                chunk = node_ids[i : i + 500]
+                ph = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"""SELECT n.*, a.logical_bytes AS agg_logical_bytes
+                        FROM nodes n
+                        LEFT JOIN aggregates a ON n.id = a.node_id
+                        WHERE n.id IN ({ph})""",
+                    chunk,
+                ).fetchall()
+                for r in rows:
+                    node = self._row_to_node(r)
+                    size_bytes = node.size_bytes
+                    if node.kind == NodeKind.DIR and r["agg_logical_bytes"] is not None:
+                        size_bytes = int(r["agg_logical_bytes"])
+                    out[node.id] = {
+                        "node": node,
+                        "size_bytes": size_bytes,
+                    }
+        return out
+
     def get_node(self, node_id: int) -> NodeRecord:
-        with self._connect() as conn:
+        with self._connect(readonly=True) as conn:
             row = conn.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
             if not row:
                 raise RecordNotFound(f"节点不存在: {node_id}")
@@ -1207,7 +1360,7 @@ class SpaceStore:
             target_norm = os.path.normcase(os.path.normpath(root_path))
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT s.id, s.root_path, p.keep FROM sessions s JOIN policies p ON s.id = p.session_id ORDER BY s.created_at DESC LIMIT 50"
+                "SELECT s.id, s.root_path, p.keep FROM sessions s JOIN policies p ON s.id = p.session_id WHERE s.deleted_at IS NULL ORDER BY s.created_at DESC LIMIT 50"
             ).fetchall()
             for r in rows:
                 if os.path.normcase(os.path.normpath(r["root_path"])) == target_norm:
@@ -1229,7 +1382,7 @@ class SpaceStore:
         target_norm = os.path.normcase(os.path.normpath(str(target)))
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, root_path FROM sessions ORDER BY created_at DESC LIMIT 40"
+                "SELECT id, root_path FROM sessions WHERE deleted_at IS NULL ORDER BY created_at DESC LIMIT 40"
             ).fetchall()
             # 1. Exact path match from most recent completed session
             for r in rows:
@@ -1319,18 +1472,26 @@ class SpaceStore:
         Cursor format: base64(f"{sort_value}:{id}") for deterministic stable traversal.
         """
         limit = min(max(1, limit), 100)
-        # File-only pages retain the existing size index. Directory rows use the
-        # same aggregate value for sorting, paging, and the visible size.
+        # File-only pages hit partial indexes (idx_nodes_file_size / idx_nodes_file_mtime)
+        # directly without joining directory aggregates or building a temp B-tree.
+        file_only = kind_filter == "file"
         size_key = "n.size_bytes"
-        if kind_filter in (None, "dir"):
+        if not file_only:
             size_key = "CASE WHEN n.kind = 'dir' THEN COALESCE(a.logical_bytes, n.size_bytes) ELSE n.size_bytes END"
-        mtime_ms_expr = "CAST(n.mtime * 1000 AS INTEGER)"
-        query = [
-            f"SELECT n.*, {size_key} AS effective_size, {mtime_ms_expr} AS mtime_ms, "
-            "a.allocated_bytes AS agg_allocated, a.file_count AS agg_files, a.dir_count AS agg_dirs "
-            "FROM nodes n LEFT JOIN aggregates a ON n.id = a.node_id "
-            "WHERE n.session_id = ? AND n.generation = ? AND n.observation_status != 'RECYCLED'"
-        ]
+        if file_only:
+            query = [
+                f"SELECT n.*, {size_key} AS effective_size, "
+                "NULL AS agg_allocated, NULL AS agg_files, NULL AS agg_dirs "
+                "FROM nodes n "
+                "WHERE n.session_id = ? AND n.generation = ? AND n.observation_status != 'RECYCLED'"
+            ]
+        else:
+            query = [
+                f"SELECT n.*, {size_key} AS effective_size, "
+                "a.allocated_bytes AS agg_allocated, a.file_count AS agg_files, a.dir_count AS agg_dirs "
+                "FROM nodes n LEFT JOIN aggregates a ON n.id = a.node_id "
+                "WHERE n.session_id = ? AND n.generation = ? AND n.observation_status != 'RECYCLED'"
+            ]
         params: list[Any] = [session_id, generation]
 
         clean_q = query_text.strip().lower() if query_text else ""
@@ -1347,7 +1508,7 @@ class SpaceStore:
             if clean_q:
                 # Search descendants inside the selected directory subtree
                 parent_row = None
-                with self._connect() as pconn:
+                with self._connect(readonly=True) as pconn:
                     parent_row = pconn.execute(
                         "SELECT norm_path_key FROM nodes WHERE id = ? AND session_id = ? AND generation = ?",
                         (parent_id, session_id, generation),
@@ -1385,9 +1546,10 @@ class SpaceStore:
             params.append(limit + 1)
         elif sort_by == "mtime_asc":
             if cur_val is not None and cur_id is not None:
-                query.append(f"AND ({mtime_ms_expr} > ? OR ({mtime_ms_expr} = ? AND n.id > ?))")
-                params.extend([int(cur_val), int(cur_val), cur_id])
-            query.append(f"ORDER BY {mtime_ms_expr} ASC, n.id ASC LIMIT ?")
+                cur_mtime = float(cur_val)
+                query.append("AND (n.mtime > ? OR (n.mtime = ? AND n.id > ?))")
+                params.extend([cur_mtime, cur_mtime, cur_id])
+            query.append("ORDER BY n.mtime ASC, n.id ASC LIMIT ?")
             params.append(limit + 1)
         elif sort_by == "name_asc":
             if cur_val is not None and cur_id is not None:
@@ -1403,7 +1565,7 @@ class SpaceStore:
             params.append(limit + 1)
 
         sql = " ".join(query)
-        with self._connect() as conn:
+        with self._connect(readonly=True) as conn:
             rows = conn.execute(sql, params).fetchall()
 
         items = []
@@ -1436,7 +1598,7 @@ class SpaceStore:
             if sort_by == "size_desc":
                 raw_cur = f"{last['effective_size']}:{last['id']}"
             elif sort_by == "mtime_asc":
-                raw_cur = f"{int(last['mtime_ms'])}:{last['id']}"
+                raw_cur = f"{repr(float(last['mtime']))}:{last['id']}"
             elif sort_by == "name_asc":
                 raw_cur = f"{last['name']}:{last['id']}"
             else:
@@ -1446,7 +1608,9 @@ class SpaceStore:
         return items, next_cursor
 
     # Plans and Execution
-    def create_plan(self, plan: PlanRecord, items: list[dict]) -> None:
+    def create_plan(
+        self, plan: PlanRecord, items: list[dict], *, completed_job: Optional[JobRecord] = None
+    ) -> None:
         with self._lock, self._connect() as conn:
             try:
                 conn.execute("ALTER TABLE plans ADD COLUMN content_budget_bytes INTEGER DEFAULT 8589934592")
@@ -1489,6 +1653,8 @@ class SpaceStore:
                         it["updated_at"],
                     )
                 )
+            if completed_job is not None:
+                self._write_job(conn, completed_job)
             conn.execute("COMMIT")
 
     def get_plan(self, plan_id: str) -> PlanRecord:
@@ -1496,7 +1662,7 @@ class SpaceStore:
             row = conn.execute("SELECT * FROM plans WHERE id = ?", (plan_id,)).fetchone()
             if not row:
                 raise RecordNotFound(f"计划不存在: {plan_id}")
-            budget = row["content_budget_bytes"] if "content_budget_bytes" in row.keys() and row["content_budget_bytes"] else 8589934592
+            budget = row["content_budget_bytes"] if "content_budget_bytes" in row.keys() and row["content_budget_bytes"] is not None else 8589934592
             return PlanRecord(
                 id=row["id"],
                 session_id=row["session_id"],
@@ -1524,7 +1690,7 @@ class SpaceStore:
             ).fetchall()
             results = []
             for row in rows:
-                budget = row["content_budget_bytes"] if "content_budget_bytes" in row.keys() and row["content_budget_bytes"] else 8589934592
+                budget = row["content_budget_bytes"] if "content_budget_bytes" in row.keys() and row["content_budget_bytes"] is not None else 8589934592
                 results.append(
                     PlanRecord(
                         id=row["id"],

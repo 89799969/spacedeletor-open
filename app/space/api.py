@@ -108,8 +108,8 @@ class SaveDecisionsRequest(BaseModel):
 
 # API Routes
 @protected_router.get("/volumes")
-def list_volumes(service: SpaceService = Depends(get_space_service)):
-    return {"volumes": service.list_volumes()}
+def list_volumes():
+    return {"volumes": SpaceService.list_volumes()}
 
 
 @protected_router.post("/sessions", status_code=status.HTTP_201_CREATED)

@@ -1,13 +1,15 @@
 """Unit tests for content binding, SHA-256 integrity, same-length rewrite, and 3 GiB file (SC-15, SC-18)."""
 import os
 from pathlib import Path
+import stat
+from types import SimpleNamespace
 import pytest
 
 from app.space.bindings import (
     BindingBudgetExceeded,
     ContentBindingVerifier,
 )
-from app.space.models import StaleError
+from app.space.models import METADATA_BINDING_TREE_V1, METADATA_BINDING_TREE_V2, StaleError
 from scripts.create_space_fixtures import make_sparse
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -86,6 +88,74 @@ def test_sc18_counterexample_budget_exceeded(tmp_path):
         verifier.bind_file(f9g)
 
 
+def test_metadata_bindings_skip_content_io_and_detect_nested_changes(tmp_path, monkeypatch):
+    tree = tmp_path / "candidate"
+    file = tree / "nested" / "file.txt"
+    file.parent.mkdir(parents=True)
+    file.write_bytes(b"baseline")
+    verifier = ContentBindingVerifier(max_bytes=0)
+    with monkeypatch.context() as patch:
+        def unexpected_open(*args, **kwargs):
+            pytest.fail("Metadata verification opened a file body")
+
+        patch.setattr("app.space.bindings.open", unexpected_open, raising=False)
+        file_binding = verifier.bind_file_metadata(file)
+        tree_binding = verifier.bind_tree_metadata(tree, tmp_path, [], [])
+        verifier.verify_file(file, file_binding)
+        verifier.verify_tree(tree, tree_binding, tmp_path, [], [])
+    assert verifier.total_bytes_read == 0
+
+    old = file.stat()
+    os.utime(file, ns=(old.st_atime_ns, old.st_mtime_ns + 10_000_000_000))
+    with pytest.raises(StaleError, match="元数据"):
+        verifier.verify_file(file, file_binding)
+    with pytest.raises(StaleError, match="目录子项"):
+        verifier.verify_tree(tree, tree_binding, tmp_path, [], [])
+
+    tree_binding = verifier.bind_tree_metadata(tree, tmp_path, [], [])
+    (tree / "nested" / "new.txt").write_bytes(b"unselected child")
+    with pytest.raises(StaleError, match="目录子项"):
+        verifier.verify_tree(tree, tree_binding, tmp_path, [], [])
+
+
+def test_directory_size_variation_does_not_invalidate_new_metadata_plans(tmp_path, monkeypatch):
+    tree = tmp_path / "candidate"
+    child = tree / "nested"
+    child.mkdir(parents=True)
+    (child / "sample.txt").write_bytes(b"same content")
+    real_stat = ContentBindingVerifier._metadata_stat
+    vary_directory_size = False
+    reads = {}
+
+    def directory_stat(path):
+        value = real_stat(path)
+        if not stat.S_ISDIR(value.st_mode):
+            return value
+        reads[path] = reads.get(path, 0) + 1
+        fields = {
+            name: getattr(value, name, 0) for name in (
+                "st_dev", "st_ino", "st_mode", "st_mtime_ns", "st_ctime_ns",
+                "st_file_attributes", "st_reparse_tag",
+            )
+        }
+        size = 0 if vary_directory_size and reads[path] % 2 == 0 else 4096
+        return SimpleNamespace(**fields, st_size=size)
+
+    monkeypatch.setattr(ContentBindingVerifier, "_metadata_stat", staticmethod(directory_stat))
+    verifier = ContentBindingVerifier(max_bytes=0)
+    previous = verifier.bind_tree_metadata(tree, tmp_path, [], [], include_directory_size=True)
+    assert previous["format"] == METADATA_BINDING_TREE_V1
+    verifier.verify_tree(tree, previous, tmp_path, [], [])
+
+    vary_directory_size = True
+    current = verifier.bind_tree_metadata(tree, tmp_path, [], [])
+    assert current["format"] == METADATA_BINDING_TREE_V2
+    assert current["total_size_bytes"] == len(b"same content")
+    verifier.verify_tree(tree, current, tmp_path, [], [])
+    with pytest.raises(StaleError, match="目录在核验期间已发生变动"):
+        verifier.verify_tree(tree, previous, tmp_path, [], [])
+
+
 def test_directory_with_internal_junction_and_symlink_binds_without_following_targets(tmp_path, monkeypatch):
     """pnpm/venv directories containing internal junctions or symlinks bind safely without traversing targets,
     detect link retargeting as StaleError, and still enforce lexical keep_paths.
@@ -145,6 +215,10 @@ def test_directory_with_internal_junction_and_symlink_binds_without_following_ta
         # Unchanged verification passes
         verifier2 = ContentBindingVerifier()
         verifier2.verify_tree(nm_tree, binding, session_root, keep_paths=[], exclude_paths=[])
+        if created_native_link:
+            metadata_binding = verifier2.bind_tree_metadata(nm_tree, session_root, [], [])
+            assert metadata_binding["total_size_bytes"] == len(b'{"lockfileVersion": 9}')
+            verifier2.verify_tree(nm_tree, metadata_binding, session_root, [], [])
 
         # Lexical keep_paths on internal link must still raise ProtectionViolation
         with pytest.raises(ProtectionViolation, match="keep"):
@@ -166,6 +240,9 @@ def test_directory_with_internal_junction_and_symlink_binds_without_following_ta
 
         with pytest.raises(StaleError, match="结构或内容已在预览后发生变动"):
             ContentBindingVerifier().verify_tree(nm_tree, binding, session_root, keep_paths=[], exclude_paths=[])
+        if created_native_link:
+            with pytest.raises(StaleError, match="变动"):
+                ContentBindingVerifier().verify_tree(nm_tree, metadata_binding, session_root, [], [])
     finally:
         if created_native_link and (link_dir.exists() or link_dir.is_symlink()):
             try:

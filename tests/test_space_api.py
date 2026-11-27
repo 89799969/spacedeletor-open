@@ -1,5 +1,6 @@
 """API tests for /api/v1/space routes (SC-12, SC-13)."""
 import time
+from threading import Event
 from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
@@ -14,6 +15,70 @@ HEADERS = {
     "Origin": "http://127.0.0.1:1420",
     "X-Workspace-Session": ws_api.SESSION_TOKEN,
 }
+
+
+def test_volume_listing_does_not_open_the_history_store(monkeypatch):
+    def open_history():
+        pytest.fail("The volume route attempted to initialize the history database")
+
+    with monkeypatch.context() as patch:
+        patch.setitem(app.dependency_overrides, get_space_service, open_history)
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            response = client.get("/api/v1/space/volumes", headers=HEADERS)
+    assert response.status_code == 200
+    assert isinstance(response.json()["volumes"], list)
+
+
+def test_background_preview_cancel_before_publication(tmp_path, space_client, monkeypatch):
+    client, service = space_client
+    root = tmp_path / "preview"
+    target = root / "candidate"
+    target.mkdir(parents=True)
+    (target / "sample.bin").write_bytes(b"preview data")
+    session = service.create_session("preview-session", str(root))
+    service.scanner.scan(session.id, 1, root)
+    node_id = service.store.get_node_by_path(session.id, 1, "candidate").id
+    saving = Event()
+    finish = Event()
+    prepare = service.plan_manager.prepare_preview
+
+    def hold_before_publication(*args, **kwargs):
+        prepared = prepare(*args, **kwargs)
+        saving.set()
+        assert finish.wait(5)
+        return prepared
+
+    monkeypatch.setattr(service.plan_manager, "prepare_preview", hold_before_publication)
+    response = client.post(f"/api/v1/space/sessions/{session.id}/preview-jobs", headers=HEADERS, json={
+        "request_id": "preview-cancel", "generation": 1, "node_ids": [node_id],
+        "policy_revision": 1, "background": True,
+    })
+    assert response.status_code == 202
+    job_path = f"/api/v1/space/jobs/{response.json()['id']}"
+    try:
+        assert saving.wait(5)
+        running = client.get(job_path, headers=HEADERS).json()
+        assert running["status"] == "RUNNING"
+        assert running["metrics"]["stage"] == "saving"
+        assert running["metrics"]["bytes_read"] == 0
+        assert running["metrics"]["entries_checked"] == 1
+        cancellation = client.post(f"{job_path}/cancel", headers=HEADERS)
+        assert cancellation.status_code == 200
+        assert cancellation.json()["status"] == "CANCELLING"
+        assert client.get(job_path, headers=HEADERS).json()["status"] == "CANCELLING"
+    finally:
+        finish.set()
+
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        job = client.get(job_path, headers=HEADERS).json()
+        if job["status"] == "CANCELLED":
+            break
+        time.sleep(0.01)
+    assert job["status"] == "CANCELLED"
+    assert "plan_id" not in job["metrics"]
+    assert service.list_session_plans(session.id) == []
+    assert (target / "sample.bin").read_bytes() == b"preview data"
 
 
 @pytest.fixture

@@ -293,11 +293,13 @@ test('Switching node.id or scope resets disclosure and unsent question without f
       cleanup_impact: '清理后需重新构建',
       recommendation: 'CONSIDER_CLEANUP',
       facts: [{ id: 'E1', text: '旧节点事实' }],
+      unknowns: ['旧节点的额外确认事项'],
     },
     cloudAuthorized: true,
   });
 
   // Expand all sections and type an unsent follow-up question
+  setupState.advisoriesOpen.value = true;
   setupState.detailOpen.value = true;
   setupState.factsOpen.value = true;
   setupState.aiOpen.value = true;
@@ -312,9 +314,11 @@ test('Switching node.id or scope resets disclosure and unsent question without f
     cleanup_impact: '清理后需重新构建',
     recommendation: 'CONSIDER_CLEANUP',
     facts: [{ id: 'E1', text: '旧节点事实' }],
+    unknowns: ['旧节点的额外确认事项'],
     cloud: { status: 'COMPLETED', model: 'deepseek-chat', total_tokens: 150 },
   };
   await Vue.nextTick();
+  assert.equal(setupState.advisoriesOpen.value, true);
   assert.equal(setupState.detailOpen.value, true);
   assert.equal(setupState.factsOpen.value, true);
   assert.equal(setupState.aiOpen.value, true);
@@ -324,6 +328,7 @@ test('Switching node.id or scope resets disclosure and unsent question without f
   props.node = { id: 11, name: 'notes.txt', relative_path: 'docs/notes.txt', kind: 'file', size_bytes: 256 };
   await Vue.nextTick();
 
+  assert.equal(setupState.advisoriesOpen.value, false, 'Switching node.id must collapse advisory section');
   assert.equal(setupState.detailOpen.value, false, 'Switching node.id must collapse detail section');
   assert.equal(setupState.factsOpen.value, false, 'Switching node.id must collapse facts section');
   assert.equal(setupState.aiOpen.value, false, 'Switching node.id must collapse AI section');
@@ -347,8 +352,8 @@ test('Switching node.id or scope resets disclosure and unsent question without f
   assert.equal(setupState.customQuestion.value, '', 'Switching scope session_id must reset unsent question');
 });
 
-test('First screen shows blockers, stale state, unconfirmed summary, and truthful loading/cloud-failed/unauthorized states', async () => {
-  const { props, renderHtml } = mountFileDetails({
+test('First screen distinguishes protection, stale analysis, advisory checks and loading/cloud states', async () => {
+  const { props, events, renderHtml, renderSnapshot } = mountFileDetails({
     node: { id: 30, name: 'src', relative_path: 'src', kind: 'dir', size_bytes: 4096 },
     nodeDetails: {
       node_id: 30,
@@ -365,12 +370,14 @@ test('First screen shows blockers, stale state, unconfirmed summary, and truthfu
     cloudAuthorized: false,
   });
 
-  const html = await renderHtml();
+  const { html, vnode } = await renderSnapshot();
   const firstScreen = extractVisibleFirstScreen(html);
 
   assert.ok(firstScreen.includes('受保护，不能移入回收站'), 'Blocker alert must appear on first screen');
   assert.ok(firstScreen.includes('历史解释已过期，需复核'), 'Stale alert must appear on first screen');
-  assert.ok(firstScreen.includes('仍有 2 项未确认事项及 1 条提醒'), 'Unconfirmed summary must appear on first screen');
+  assert.ok(firstScreen.includes('清理前建议确认（2 项）'));
+  assert.ok(firstScreen.includes('另有 1 条提醒'));
+  assert.ok(!firstScreen.includes('尚未确认是否被其他工程引用'));
   assert.ok(firstScreen.includes('暂无用途摘要'), 'Missing summary must show truthful placeholder');
   assert.ok(firstScreen.includes('待核对'), 'Missing recommendation maps to 待核对');
   assert.ok(firstScreen.includes('云端失败'), 'Cloud FAILED status must be visible on AI entry');
@@ -382,6 +389,13 @@ test('First screen shows blockers, stale state, unconfirmed summary, and truthfu
   assert.ok(html.includes('命中系统核心源码保护规则'));
   assert.ok(html.includes('上游网关超时 502'));
   assert.ok(html.includes('可考虑清理'));
+
+  const [advisories] = findVNodes(vnode, n => n.type === 'details' && n.props?.class.includes('advisory-disclosure'));
+  advisories.props.onToggle({ target: { open: true } });
+  await Vue.nextTick();
+  const expanded = extractVisibleFirstScreen(await renderHtml());
+  assert.match(expanded, /清理前建议确认（2 项）[\s\S]*尚未确认是否被其他工程引用[\s\S]*未检查隐藏配置文件[\s\S]*目录在扫描后有修改[\s\S]*actions-row/);
+  assert.equal(events.length, 0, 'Reading advisory checks must not trigger requests or modify the draft');
 
   // Loading state hides summary/actions cleanly
   props.isLoadingDetails = true;

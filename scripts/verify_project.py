@@ -88,6 +88,7 @@ def main():
         run('backend',[sys.executable,'-B','-m','pytest','-q','--junitxml='+str(output/'backend.xml')])
     else:steps.append({'name':'backend','status':'SKIPPED','reason':'Frontend build prerequisite failed'})
     if node:
+        environment['SPACEDELETOR_E2E_PYTHON'] = sys.executable
         files=[str(p) for p in sorted((ROOT/'frontend/tests').glob('*.test.js'))]
         run('frontend',[node,'--test','--test-reporter=junit','--test-reporter-destination='+str(output/'frontend.xml'),*files],ROOT/'frontend')
     else:steps.append({'name':'frontend','status':'FAILED','error':'Node.js is unavailable'})

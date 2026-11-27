@@ -8,10 +8,10 @@ import secrets
 import shutil
 import stat
 import time
-from typing import Optional
+from typing import Callable, Optional
 from uuid import uuid4
 
-from app.space.bindings import ContentBindingVerifier, MAX_PLAN_ITEMS
+from app.space.bindings import BindingCancelled, ContentBindingVerifier, MAX_CONTENT_BUDGET_BYTES, MAX_PLAN_ITEMS
 from app.space.models import (
     Conflict,
     GLOBAL_EXECUTION_LOCK,
@@ -71,6 +71,28 @@ class SpacePlanManager:
         budget_gib: Optional[int] = None,
         is_cancelled: Optional[callable] = None,
     ) -> PlanRecord:
+        plan, items = self.prepare_preview(
+            session_id, generation, node_ids, policy_revision, authorization,
+            on_pause_lease, on_release_lease, budget_gib, is_cancelled,
+        )
+        self.store.create_plan(plan, items)
+        return plan
+
+    def prepare_preview(
+        self,
+        session_id: str,
+        generation: int,
+        node_ids: list[int],
+        policy_revision: int,
+        authorization: str = "user_selection",
+        on_pause_lease: Optional[Callable[[str, str], None]] = None,
+        on_release_lease: Optional[Callable[[str, str], None]] = None,
+        budget_gib: Optional[int] = None,
+        is_cancelled: Optional[Callable[[], bool]] = None,
+        on_progress: Optional[Callable[[dict], None]] = None,
+    ) -> tuple[PlanRecord, list[dict]]:
+        if on_progress:
+            on_progress({"stage": "preparing"})
         if not node_ids or len(node_ids) > MAX_PLAN_ITEMS:
             raise ValidationError(f"选择目标数量必须在 1 到 {MAX_PLAN_ITEMS} 之间")
 
@@ -107,8 +129,22 @@ class SpacePlanManager:
             if not any(_is_descendant(parent.relative_path, c_p) for parent in deduped_nodes):
                 deduped_nodes.append(n)
 
-        budget_bytes = budget_gib * 1024 * 1024 * 1024 if (budget_gib and budget_gib > 0) else (8 * 1024 * 1024 * 1024)
-        verifier = ContentBindingVerifier(max_bytes=budget_bytes, is_cancelled=is_cancelled)
+        # An explicit byte budget retains the content-hash contract for existing callers.
+        hash_content = budget_gib is not None
+        budget_bytes = 0
+        if hash_content:
+            budget_bytes = budget_gib * 1024 ** 3 if budget_gib > 0 else MAX_CONTENT_BUDGET_BYTES
+        stage = "hashing" if hash_content else "metadata"
+        target_progress = {"targets_total": len(deduped_nodes)}
+
+        def report_progress(metrics: dict) -> None:
+            on_progress({**target_progress, **metrics})
+
+        verifier = ContentBindingVerifier(
+            max_bytes=budget_bytes,
+            is_cancelled=is_cancelled,
+            on_progress=report_progress if on_progress else None,
+        )
 
         # Acquire pause lease on discovery task
         lease_id = f"preview_{uuid4().hex[:8]}"
@@ -120,9 +156,10 @@ class SpacePlanManager:
             items_to_create = []
             now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
-            for node in deduped_nodes:
+            for index, node in enumerate(deduped_nodes):
                 if is_cancelled and is_cancelled():
                     raise ValidationError("预览任务已被取消")
+                target_progress.update(target_index=index + 1, current_path=node.relative_path)
                 target_path = root_path / node.relative_path if node.relative_path else root_path
                 # Check protection
                 check_protection(root_path, target_path, policy.keep, policy.exclude_scan, self.runtime_dirs)
@@ -153,15 +190,22 @@ class SpacePlanManager:
                         raise Conflict(f"文件元数据在扫描后已变化，请重新扫描并确认：{node.relative_path}")
 
                 if node.kind == NodeKind.FILE:
-                    binding = verifier.bind_file(target_path)
+                    verifier.report_progress(stage, force=True)
+                    binding = (verifier.bind_file(target_path) if hash_content
+                               else verifier.bind_file_metadata(target_path))
                     sz = binding["size_bytes"]
                 elif node.kind == NodeKind.DIR:
-                    binding = verifier.bind_tree(
-                        target_path, root_path, policy.keep, policy.exclude_scan, self.runtime_dirs
-                    )
+                    if hash_content:
+                        verifier.preflight_tree(target_path)
+                    verifier.report_progress(stage, force=True)
+                    bind_tree = verifier.bind_tree if hash_content else verifier.bind_tree_metadata
+                    binding = bind_tree(target_path, root_path, policy.keep, policy.exclude_scan, self.runtime_dirs)
                     sz = binding["total_size_bytes"]
                 else:
                     raise ValidationError(f"暂不支持处置类型: {node.kind}")
+
+                if not hash_content and binding["metadata"] != verifier.metadata_fingerprint(curr_st):
+                    raise Conflict(f"目标在生成计划时发生变动，请重新检查：{node.relative_path}")
 
                 total_bytes += sz
                 items_to_create.append({
@@ -193,8 +237,10 @@ class SpacePlanManager:
                 content_budget_bytes=budget_bytes,
             )
 
-            self.store.create_plan(plan, items_to_create)
-            return plan
+            if is_cancelled and is_cancelled():
+                raise ValidationError("预览任务已被取消")
+            verifier.report_progress("saving", force=True)
+            return plan, items_to_create
 
         finally:
             if on_release_lease:
@@ -288,11 +334,15 @@ class SpacePlanManager:
             plan = self.store.get_plan(plan_id)
             session = self.store.get_session(plan.session_id)
             policy = self.store.get_policy(plan.session_id)
-            root_path = check_root_identity_and_reparse(
-                session.root_path,
-                stored_identity=session.root_identity,
-                stored_volume_identity=session.volume_identity,
-            )
+            try:
+                root_path = check_root_identity_and_reparse(
+                    session.root_path,
+                    stored_identity=session.root_identity,
+                    stored_volume_identity=session.volume_identity,
+                )
+            except (ProtectionViolation, ValidationError, OSError):
+                self.store.update_plan_status(plan_id, PlanStatus.FAILED)
+                raise
             items = self.store.get_plan_items(plan_id)
 
             vol_before = None
@@ -301,39 +351,29 @@ class SpacePlanManager:
             except Exception:
                 pass
 
-            budget = getattr(plan, "content_budget_bytes", 8 * 1024 * 1024 * 1024)
-            verifier = ContentBindingVerifier(max_bytes=budget, is_cancelled=is_cancelled)
+            verifier = ContentBindingVerifier(max_bytes=plan.content_budget_bytes, is_cancelled=is_cancelled)
             processed_bytes = 0
             moved_trash_bytes = 0
             success_count = 0
             failed_count = 0
             unknown_count = 0
-            cancelled_count = 0
-            was_cancelled = False
+            cancelled_from = None
 
             for idx, it in enumerate(items):
                 if is_cancelled and is_cancelled():
-                    was_cancelled = True
-                    for rem in items[idx:]:
-                        self.store.update_plan_item_status(
-                            rem.id, ItemStatus.CANCELLED, error="执行已取消，未处理此项"
-                        )
-                        cancelled_count += 1
+                    cancelled_from = idx
                     break
                 target_path = Path(session.root_path) / it.relative_path if it.relative_path else Path(session.root_path)
 
-                # 1. Update status to MOVING before any mutation
-                self.store.update_plan_item_status(it.id, ItemStatus.MOVING)
-
-                # 1b. Check protection at execution time
+                # 1. Check protection at execution time
                 try:
                     check_protection(Path(session.root_path), target_path, policy.keep, policy.exclude_scan, self.runtime_dirs)
-                except ProtectionViolation as e:
+                except (ProtectionViolation, OSError) as e:
                     self.store.update_plan_item_status(it.id, ItemStatus.FAILED, error=f"执行前保护检查失败: {e}")
                     failed_count += 1
                     continue
 
-                # 2. Re-verify content binding (catches same-length rewrite with restored mtime)
+                # 2. Verify using the format recorded by the plan.
                 try:
                     if it.kind == NodeKind.FILE.value:
                         verifier.verify_file(target_path, it.content_binding)
@@ -341,6 +381,11 @@ class SpacePlanManager:
                         verifier.verify_tree(
                             target_path, it.content_binding, root_path, policy.keep, policy.exclude_scan, self.runtime_dirs
                         )
+                    else:
+                        raise StaleError("计划条目类型无法核验")
+                except BindingCancelled:
+                    cancelled_from = idx
+                    break
                 except StaleError as e:
                     self.store.update_plan_item_status(it.id, ItemStatus.STALE, error=str(e))
                     failed_count += 1
@@ -350,6 +395,10 @@ class SpacePlanManager:
                     failed_count += 1
                     continue
 
+                self.store.update_plan_item_status(it.id, ItemStatus.MOVING)
+                if is_cancelled and is_cancelled():
+                    cancelled_from = idx
+                    break
                 processed_bytes += it.size_bytes
 
                 # 3. Call recycler
@@ -401,13 +450,20 @@ class SpacePlanManager:
                     )
                     unknown_count += 1
 
+            cancelled_count = 0
+            if cancelled_from is not None:
+                remaining = items[cancelled_from:]
+                for item in remaining:
+                    self.store.update_plan_item_status(item.id, ItemStatus.CANCELLED, error="执行已取消，未处理此项")
+                cancelled_count = len(remaining)
+
             vol_after = None
             try:
                 vol_after = shutil.disk_usage(str(root_path)).free
             except Exception:
                 pass
 
-            final_status = PlanStatus.CANCELLED if was_cancelled else PlanStatus.COMPLETED
+            final_status = PlanStatus.CANCELLED if cancelled_from is not None else PlanStatus.COMPLETED
             self.store.update_plan_status(plan_id, final_status)
 
             return {

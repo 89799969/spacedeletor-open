@@ -1,13 +1,15 @@
 """Background job manager, state transitions, pause leases, and cancellation."""
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import json
 import threading
 import time
-from typing import Callable, Optional
+from typing import Callable, Optional, TypeVar
 from uuid import uuid4
 
+from app.space.bindings import BindingByteBudgetExceeded
 from app.space.models import (
     Conflict,
     JobRecord,
@@ -15,6 +17,8 @@ from app.space.models import (
     RecordNotFound,
 )
 from app.space.store import SpaceStore
+
+JobResult = TypeVar("JobResult")
 
 
 class SpaceJobManager:
@@ -36,8 +40,9 @@ class SpaceJobManager:
         request_id: str,
         operation: str,
         payload: dict,
-        target_fn: Callable[..., dict],
+        target_fn: Callable[..., JobResult],
         generation: Optional[int] = None,
+        persist_completion: Optional[Callable[[JobResult, JobRecord], None]] = None,
     ) -> JobRecord:
         payload_digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
@@ -84,49 +89,73 @@ class SpaceJobManager:
             self._pause_events[job_id] = pause_evt
 
             def thread_runner():
-                job.status = JobStatus.RUNNING
-                job.timestamps["started_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                self.store.save_job(job)
-
-                last_progress_save = [0.0]
+                last_progress_save = 0.0
+                last_stage = None
 
                 def on_progress(metrics: dict):
+                    nonlocal last_progress_save, last_stage
                     job.metrics = metrics.copy()
                     now = time.monotonic()
-                    if now - last_progress_save[0] >= 0.25:
-                        last_progress_save[0] = now
+                    stage = metrics.get("stage")
+                    if stage != last_stage or now - last_progress_save >= 0.25:
+                        last_progress_save = now
+                        last_stage = stage
                         try:
-                            self.store.save_job(job)
+                            with self._lock:
+                                if not cancel_evt.is_set():
+                                    self.store.update_job_metrics(job.id, job.metrics)
                         except Exception:
                             pass
 
+                result = None
+                task_error = None
                 try:
-                    import inspect
-                    sig = inspect.signature(target_fn)
-                    kwargs = {
-                        "is_cancelled": cancel_evt.is_set,
-                        "is_paused": lambda: not pause_evt.is_set(),
-                    }
-                    if "on_progress" in sig.parameters:
-                        kwargs["on_progress"] = on_progress
-                    result_metrics = target_fn(**kwargs)
-                    job.metrics = result_metrics or {}
-                    if cancel_evt.is_set():
-                        job.status = JobStatus.CANCELLED
-                        job.error = {"code": "CANCELLED", "message": "任务已取消"}
-                    else:
-                        job.status = JobStatus.COMPLETED
-                except Exception as exc:
-                    if cancel_evt.is_set():
-                        job.status = JobStatus.CANCELLED
-                        job.error = {"code": "CANCELLED", "message": "任务已取消"}
-                    else:
-                        job.status = JobStatus.FAILED
-                        job.error = {"code": "INTERNAL_ERROR", "message": str(exc)}
-                finally:
-                    job.timestamps["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-                    self.store.save_job(job)
                     with self._lock:
+                        if not cancel_evt.is_set():
+                            job.status = JobStatus.RUNNING
+                            job.timestamps["started_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                            self.store.save_job(job)
+                    if not cancel_evt.is_set():
+                        import inspect
+                        kwargs = {
+                            "is_cancelled": cancel_evt.is_set,
+                            "is_paused": lambda: not pause_evt.is_set(),
+                        }
+                        if "on_progress" in inspect.signature(target_fn).parameters:
+                            kwargs["on_progress"] = on_progress
+                        result = target_fn(**kwargs)
+                except Exception as exc:
+                    task_error = exc
+
+                with self._lock:
+                    try:
+                        if persist_completion is None and result is not None:
+                            job.metrics = result
+                        job.timestamps["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                        if cancel_evt.is_set():
+                            job.status = JobStatus.CANCELLED
+                            job.error = {"code": "CANCELLED", "message": "任务已取消"}
+                        else:
+                            try:
+                                if task_error is not None:
+                                    raise task_error
+                                job.status = JobStatus.COMPLETED
+                                if persist_completion is not None:
+                                    persist_completion(result, job)
+                                    return  # The callback committed the result and terminal job together.
+                            except BindingByteBudgetExceeded as exc:
+                                job.status = JobStatus.FAILED
+                                job.error = {
+                                    "code": "CONTENT_BYTE_BUDGET_EXCEEDED",
+                                    "message": str(exc),
+                                    "limit_bytes": exc.limit_bytes,
+                                    "minimum_bytes": exc.minimum_bytes,
+                                }
+                            except Exception as exc:
+                                job.status = JobStatus.FAILED
+                                job.error = {"code": "INTERNAL_ERROR", "message": str(exc)}
+                        self.store.save_job(job)
+                    finally:
                         self._active_threads.pop(job_id, None)
                         self._cancel_flags.pop(job_id, None)
                         self._pause_events.pop(job_id, None)
@@ -134,7 +163,7 @@ class SpaceJobManager:
             thread = threading.Thread(target=thread_runner, name=f"SpaceJob-{job_id}", daemon=True)
             self._active_threads[job_id] = thread
             thread.start()
-            return job
+            return replace(job, timestamps=job.timestamps.copy())
 
     def list_active_jobs(self) -> list[JobRecord]:
         with self._lock:

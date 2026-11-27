@@ -144,7 +144,7 @@ function receiptMeta(status) {
           <AppIcon name="info" :size="14" class="alert-ico" />
           <div class="safety-text">
             <strong>安全执行说明：</strong>
-            将通过 Windows 原生回收站接口移入对应磁盘回收站。系统受保护路径与持久保留路径不可绕过，执行前会再次核验文件内容绑定；如卷未开启回收站或超出配额，系统会拒绝而非永久删除。
+            将通过 Windows 原生回收站接口移入对应磁盘回收站。执行前会复核保护范围，并{{ plan?.verification_mode === 'metadata' ? '核对对象身份、文件元数据和目录子项' : '再次核对内容哈希' }}。回收站不可用时会报错。
           </div>
         </div>
 
@@ -167,7 +167,7 @@ function receiptMeta(status) {
               <span class="item-label">策略版本</span>
               <span class="item-val mono">版本 {{ plan.policy_revision || 1 }}</span>
             </div>
-            <div class="plan-item">
+            <div v-if="plan.verification_mode !== 'metadata'" class="plan-item">
               <span class="item-label">内容核验预算</span>
               <span class="item-val mono tabular-nums">{{ formatBytes(plan.content_budget_bytes || 8589934592) }}</span>
             </div>
@@ -258,7 +258,7 @@ function receiptMeta(status) {
             <AppIcon name="alert" :size="14" class="alert-ico" />
             <div>
               <strong>部分项目未成功移入：</strong>
-              失败或内容已变化的条目已保留在待处理清单中，未盲目删除。
+              核验未通过或执行失败的条目保留在待处理清单中，具体原因见下方回执。
             </div>
           </div>
 

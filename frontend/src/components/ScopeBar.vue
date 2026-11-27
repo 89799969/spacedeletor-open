@@ -115,6 +115,17 @@ const jobOperationLabel = computed(() => {
   return '正在进行元数据扫描';
 });
 
+const previewStage = computed(() => {
+  const stage = props.currentJob?.metrics?.stage;
+  if (stage === 'metadata') return '正在核对文件和目录';
+  if (stage === 'estimating') return '正在检查目录大小';
+  if (stage === 'hashing') return '正在读取并核验文件内容';
+  if (stage === 'saving') return '正在保存清理计划';
+  return '正在准备核验目标';
+});
+
+const cancellingJob = computed(() => props.isCancelling || props.currentJob?.status === 'CANCELLING');
+
 function operationText(op) {
   const map = {
     scan: '目录扫描',
@@ -336,7 +347,7 @@ function confirmDeleteSession(s) {
           ></span>
           <span class="hud-phase">
             {{
-              isCancelling
+              cancellingJob
                 ? '正在取消任务并收尾...'
                 : currentJob?.status === 'PAUSED'
                   ? '任务已暂停'
@@ -371,11 +382,11 @@ function confirmDeleteSession(s) {
           <button
             type="button"
             class="sd-btn sd-btn-danger sd-btn-sm"
-            :disabled="isCancelling"
+            :disabled="cancellingJob"
             @click="$emit('cancel-scan')"
           >
             <AppIcon name="stop" :size="12" />
-            <span>{{ isCancelling ? '取消中...' : '取消' }}</span>
+            <span>{{ cancellingJob ? '取消中...' : '取消' }}</span>
           </button>
         </div>
       </div>
@@ -407,6 +418,25 @@ function confirmDeleteSession(s) {
             <span class="meta-sep">·</span>
             <span>已识别单元: <strong>{{ formatNumber(currentJob?.metrics?.units_found || 0) }}</strong></span>
           </template>
+          <template v-else-if="currentJob?.operation === 'preview'">
+            <template v-if="currentJob.metrics?.target_index">
+              <span>目标 <strong>{{ currentJob.metrics.target_index }} / {{ currentJob.metrics.targets_total }}</strong></span>
+              <span class="meta-sep">·</span>
+            </template>
+            <template v-if="currentJob.metrics?.stage === 'estimating'">
+              <span>已检查 <strong>{{ formatNumber(currentJob.metrics.entries_estimated) }}</strong> 项</span>
+              <span class="meta-sep">·</span>
+              <span>已统计 <strong>{{ formatBytes(currentJob.metrics.estimated_bytes) }}</strong></span>
+            </template>
+            <template v-else-if="currentJob.metrics?.stage === 'metadata'">
+              <span>已检查 <strong>{{ formatNumber(currentJob.metrics.entries_checked) }}</strong> 项</span>
+            </template>
+            <template v-else-if="currentJob.metrics?.bytes_read != null">
+              <span>已读取 <strong>{{ formatBytes(currentJob.metrics.bytes_read) }}</strong></span>
+              <span class="meta-sep">·</span>
+              <span>已检查 <strong>{{ formatNumber(currentJob.metrics.entries_checked) }}</strong> 项</span>
+            </template>
+          </template>
           <template v-else>
             <span>文件: <strong>{{ formatNumber(currentJob?.metrics?.files_count || 0) }}</strong></span>
             <span class="meta-sep">·</span>
@@ -420,14 +450,16 @@ function confirmDeleteSession(s) {
           </template>
         </div>
         <div class="hud-progress-note">
-          <template v-if="recognitionProgress">{{ recognitionProgress.percent }}%</template>
-          <template v-else-if="isCancelling">正在停止...</template>
+          <template v-if="currentJob?.status === 'CANCELLING'">已请求取消，等待当前操作返回</template>
+          <template v-else-if="isCancelling">正在发送取消请求</template>
+          <template v-else-if="recognitionProgress">{{ recognitionProgress.percent }}%</template>
+          <template v-else-if="currentJob?.operation === 'preview'">{{ previewStage }}</template>
           <template v-else-if="scanEstimatedProgress">{{ scanEstimatedProgress.note }}</template>
           <template v-else>总量未知 · 持续流式入库</template>
         </div>
       </div>
 
-      <div v-if="currentJob?.operation !== 'recognition'" class="hud-path-ticker">
+      <div v-if="currentJob?.operation === 'scan' || currentJob?.metrics?.current_path" class="hud-path-ticker">
         <span class="ticker-lbl">当前路径</span>
         <span class="mono ticker-path" :title="currentJob?.metrics?.current_path || ''">
           {{ currentJob?.metrics?.current_path || '正在初始化扫描队列...' }}

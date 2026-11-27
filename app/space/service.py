@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
 import shutil
 import string
+import threading
 import time
 from typing import Optional
 from uuid import uuid4
@@ -50,13 +52,43 @@ class SpaceService:
         self.plan_manager = SpacePlanManager(self.store, runtime_dirs=[self.data_dir])
         from app.analysis.service import AnalysisService
         self.analysis_service = AnalysisService(self.store, runtime_dirs=[self.data_dir])
+        self._purge_stop = threading.Event()
+        self._purge_wake = threading.Event()
+        self._purge_thread = threading.Thread(
+            target=self._purge_worker_loop, name="SpacePurgeWorker", daemon=True
+        )
+        self._purge_thread.start()
+        if self.store.has_pending_deleted_sessions():
+            self._purge_wake.set()
+
+    def _purge_worker_loop(self) -> None:
+        while not self._purge_stop.is_set():
+            self._purge_wake.wait(timeout=5.0)
+            if self._purge_stop.is_set():
+                break
+            self._purge_wake.clear()
+            while not self._purge_stop.is_set():
+                try:
+                    more = self.store.purge_deleted_session_chunk(batch_size=15000)
+                except Exception:
+                    break
+                if not more:
+                    break
+                # Brief yield between chunks so foreground reads/scans stay snappy
+                self._purge_stop.wait(0.02)
 
     def close(self) -> None:
-        """Shutdown service, interrupt running jobs."""
+        """Shutdown service, interrupt running jobs and background purge worker."""
+        self._purge_stop.set()
+        self._purge_wake.set()
         self.job_manager.shutdown(timeout=3.0)
+        if self._purge_thread.is_alive():
+            self._purge_thread.join(timeout=1.0)
+        self.store.close()
 
     # 1. Volume enumeration
-    def list_volumes(self) -> list[dict]:
+    @staticmethod
+    def list_volumes() -> list[dict]:
         volumes = []
         if os.name == "nt":
             is_admin = False
@@ -189,7 +221,8 @@ class SpaceService:
         active = [j for j in self.job_manager.list_active_jobs() if j.session_id == session_id]
         if active:
             raise Conflict("该会话尚有后台任务正在运行，请先终止任务")
-        self.store.delete_session(session_id)
+        self.store.mark_session_deleted(session_id)
+        self._purge_wake.set()
 
     def _estimate_scan_scope(self, root_path: str, exclude_session_id: Optional[str] = None) -> Optional[dict]:
         """Fast pre-scan estimate without extra disk traversal: history baseline -> drive used bytes."""
@@ -573,10 +606,9 @@ class SpaceService:
         budget_gib: Optional[int] = None,
         background: bool = False,
     ) -> dict:
-        def _do_preview(is_cancelled=None):
-            plan = self.plan_manager.create_preview(
+        def prepare_preview(is_cancelled=None, is_paused=None, on_progress=None):
+            return self.plan_manager.prepare_preview(
                 session_id=session_id,
-                request_id=request_id,
                 generation=generation,
                 node_ids=node_ids,
                 policy_revision=policy_revision,
@@ -584,7 +616,10 @@ class SpaceService:
                 on_release_lease=self.job_manager.release_pause_lease,
                 budget_gib=budget_gib,
                 is_cancelled=is_cancelled,
+                on_progress=on_progress,
             )
+
+        def preview_metrics(plan):
             return {
                 "plan_id": plan.id,
                 "session_id": plan.session_id,
@@ -592,8 +627,14 @@ class SpaceService:
                 "total_items": plan.total_items,
                 "total_bytes": plan.total_bytes,
                 "expires_at": plan.expires_at,
-                "content_budget_bytes": getattr(plan, "content_budget_bytes", 8589934592),
+                "content_budget_bytes": plan.content_budget_bytes,
+                "verification_mode": plan.verification_mode,
             }
+
+        def complete_preview(prepared, job):
+            plan, items = prepared
+            completed = replace(job, metrics=preview_metrics(plan))
+            self.store.create_plan(plan, items, completed_job=completed)
 
         if background:
             payload = {
@@ -607,8 +648,9 @@ class SpaceService:
                 request_id=request_id,
                 operation="preview",
                 payload=payload,
-                target_fn=lambda is_cancelled, is_paused: _do_preview(is_cancelled=is_cancelled),
+                target_fn=prepare_preview,
                 generation=generation,
+                persist_completion=complete_preview,
             )
             return {
                 "job_id": job.id,
@@ -617,7 +659,9 @@ class SpaceService:
                 "session_id": job.session_id,
                 "operation": job.operation,
             }
-        return _do_preview()
+        plan, items = prepare_preview()
+        self.store.create_plan(plan, items)
+        return preview_metrics(plan)
 
     def list_session_plans(self, session_id: str, limit: int = 20) -> list[dict]:
         session = self.store.get_session(session_id)
@@ -639,7 +683,8 @@ class SpaceService:
                 "created_at": plan.created_at,
                 "updated_at": plan.updated_at,
                 "expires_at": plan.expires_at,
-                "content_budget_bytes": getattr(plan, "content_budget_bytes", 8589934592),
+                "content_budget_bytes": plan.content_budget_bytes,
+                "verification_mode": plan.verification_mode,
                 "items": [
                     {
                         "id": it.id,
@@ -670,7 +715,8 @@ class SpaceService:
             "total_items": plan.total_items,
             "total_bytes": plan.total_bytes,
             "expires_at": plan.expires_at,
-            "content_budget_bytes": getattr(plan, "content_budget_bytes", 8589934592),
+            "content_budget_bytes": plan.content_budget_bytes,
+            "verification_mode": plan.verification_mode,
             "items": [
                 {
                     "id": it.id,
@@ -1006,27 +1052,23 @@ class SpaceService:
         else:
             raise ValidationError(f"未知的决策动作: {action}")
 
-        # Reconstruct draft items
+        # Reconstruct draft items in one batched SQL query (eliminates N+1)
         items = []
         ordered_ids = sorted(new_ids)
+        batch_map = self.store.get_nodes_with_aggregates_by_ids(ordered_ids)
         for nid in ordered_ids:
-            try:
-                node = self.store.get_node(nid)
-                size_bytes = node.size_bytes
-                if node.kind == NodeKind.DIR:
-                    agg = self.store.get_aggregate(node.id)
-                    if agg and agg.logical_bytes is not None:
-                        size_bytes = agg.logical_bytes
-                items.append({
-                    "node_id": node.id,
-                    "relative_path": node.relative_path,
-                    "name": node.name,
-                    "kind": node.kind.value,
-                    "size_bytes": size_bytes,
-                    "file_identity": node.file_identity,
-                })
-            except Exception:
-                pass
+            entry = batch_map.get(nid)
+            if not entry:
+                continue
+            node = entry["node"]
+            items.append({
+                "node_id": node.id,
+                "relative_path": node.relative_path,
+                "name": node.name,
+                "kind": node.kind.value,
+                "size_bytes": entry["size_bytes"],
+                "file_identity": node.file_identity,
+            })
 
         self.store.save_draft(session_id, latest_gen, ordered_ids, items)
         return self.get_draft(session_id)

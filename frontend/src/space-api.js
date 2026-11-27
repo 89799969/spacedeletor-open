@@ -165,7 +165,7 @@ export class SpaceApi {
     return err;
   }
 
-  async _request(path, method = 'GET', body = null, timeout = 15000, retriedAuth = false) {
+  async _request(path, method = 'GET', body = null, timeout = 15000, retriedAuth = false, externalSignal = null) {
     if (!this.token && this.workspaceApi && typeof this.workspaceApi.token === 'string' && this.workspaceApi.token) {
       this.token = this.workspaceApi.token;
       this._handshaken = true;
@@ -178,7 +178,21 @@ export class SpaceApi {
     const resolvedBase = await this.getBase();
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeout);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeout);
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        clearTimeout(timer);
+        const cancelErr = new Error('请求已取消');
+        cancelErr.isCancelled = true;
+        throw cancelErr;
+      }
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
 
     const headers = {
       'X-Workspace-Session': this.token,
@@ -204,7 +218,7 @@ export class SpaceApi {
           // Only safe idempotent GET reads renew session and retry once; writes never blindly replay.
           if (upperMethod === 'GET' && !retriedAuth) {
             await this.connect();
-            return this._request(path, upperMethod, body, timeout, true);
+            return this._request(path, upperMethod, body, timeout, true, externalSignal);
           }
           const detail = typeof data?.detail === 'string' ? data.detail : '会话授权已失效，请重试（未重放写入操作）';
           const authErr = new Error(detail);
@@ -227,8 +241,12 @@ export class SpaceApi {
       if (err && err.status) {
         throw err;
       }
+      if (externalSignal && externalSignal.aborted && !timedOut) {
+        const cancelErr = new Error('请求已取消');
+        cancelErr.isCancelled = true;
+        throw cancelErr;
+      }
       if (err && err.name === 'AbortError') {
-        this.onConnection(false);
         throw this._buildTimeoutError(path);
       }
       this.onConnection(false);
@@ -238,6 +256,9 @@ export class SpaceApi {
       throw netErr;
     } finally {
       clearTimeout(timer);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
     }
   }
 
@@ -272,8 +293,8 @@ export class SpaceApi {
     });
   }
 
-  async getJob(jobId) {
-    const job = await this._request(`/jobs/${jobId}`);
+  async getJob(jobId, { timeout } = {}) {
+    const job = await this._request(`/jobs/${jobId}`, 'GET', null, timeout);
     if (job && typeof job === 'object' && job.metrics && !job.result) {
       job.result = job.metrics;
     }
@@ -334,6 +355,7 @@ export class SpaceApi {
       q = null,
       cursor = null,
       limit = 50,
+      signal = null,
     } = {}
   ) {
     const params = new URLSearchParams();
@@ -344,7 +366,7 @@ export class SpaceApi {
     if (q && String(q).trim()) params.set('q', String(q).trim());
     if (cursor) params.set('cursor', cursor);
     if (limit) params.set('limit', limit);
-    return this._request(`/sessions/${sessionId}/entries?${params.toString()}`);
+    return this._request(`/sessions/${sessionId}/entries?${params.toString()}`, 'GET', null, 15000, false, signal);
   }
 
   async startRecognitionJob(sessionId, requestId, mode = 'semantic_boundary', generation = null) {
@@ -364,6 +386,7 @@ export class SpaceApi {
       category = null,
       q = null,
       convergeProjects = false,
+      signal = null,
     } = {}
   ) {
     const params = new URLSearchParams();
@@ -373,7 +396,7 @@ export class SpaceApi {
     if (category && category !== 'all') params.set('category', category);
     if (q && String(q).trim()) params.set('q', String(q).trim());
     if (convergeProjects) params.set('converge_projects', 'true');
-    return this._request(`/sessions/${sessionId}/units?${params.toString()}`);
+    return this._request(`/sessions/${sessionId}/units?${params.toString()}`, 'GET', null, 15000, false, signal);
   }
 
   async updatePolicy(sessionId, { requestId, expectedRevision, addExclude = [], removeExclude = [], addKeep = [], removeKeep = [] }) {
@@ -387,8 +410,8 @@ export class SpaceApi {
     });
   }
 
-  async getNodeDetails(sessionId, nodeId) {
-    return this._request(`/sessions/${sessionId}/nodes/${nodeId}/details`);
+  async getNodeDetails(sessionId, nodeId, { signal = null } = {}) {
+    return this._request(`/sessions/${sessionId}/nodes/${nodeId}/details`, 'GET', null, 15000, false, signal);
   }
 
   async startAnalysisJob(sessionId, { requestId, nodeId, cloudMode = 'disabled', question = '' }) {

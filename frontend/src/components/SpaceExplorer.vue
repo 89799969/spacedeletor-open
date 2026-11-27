@@ -87,6 +87,66 @@ const breadcrumbs = ref([{ id: null, name: '根目录', relative_path: '', size_
 let entriesRequestToken = 0;
 let unitsRequestToken = 0;
 let activeScopeToken = 0;
+let entriesAbortController = null;
+let unitsAbortController = null;
+let detailsAbortController = null;
+let filterDebounceTimer = null;
+
+// Lightweight LRU cache for node details (max 50 entries; invalidated on analysis/decision/scope change)
+const DETAILS_CACHE_MAX = 50;
+const detailsCache = new Map();
+
+function detailCacheKey(sessionId, nodeId) {
+  const gen = overview.value?.generation ?? 0;
+  return `${sessionId}:${gen}:${nodeId}`;
+}
+
+function getCachedDetails(sessionId, nodeId) {
+  const key = detailCacheKey(sessionId, nodeId);
+  if (!detailsCache.has(key)) return null;
+  const val = detailsCache.get(key);
+  detailsCache.delete(key);
+  detailsCache.set(key, val);
+  return val;
+}
+
+function setCachedDetails(sessionId, nodeId, details) {
+  if (!details) return;
+  const key = detailCacheKey(sessionId, nodeId);
+  if (detailsCache.has(key)) detailsCache.delete(key);
+  detailsCache.set(key, details);
+  if (detailsCache.size > DETAILS_CACHE_MAX) {
+    const oldest = detailsCache.keys().next().value;
+    detailsCache.delete(oldest);
+  }
+}
+
+function invalidateDetailsCache(sessionId = null, nodeId = null) {
+  if (sessionId && nodeId != null) {
+    detailsCache.delete(detailCacheKey(sessionId, nodeId));
+  } else {
+    detailsCache.clear();
+  }
+}
+
+function abortInFlightQueries() {
+  if (filterDebounceTimer) {
+    clearTimeout(filterDebounceTimer);
+    filterDebounceTimer = null;
+  }
+  if (entriesAbortController) {
+    entriesAbortController.abort();
+    entriesAbortController = null;
+  }
+  if (unitsAbortController) {
+    unitsAbortController.abort();
+    unitsAbortController = null;
+  }
+  if (detailsAbortController) {
+    detailsAbortController.abort();
+    detailsAbortController = null;
+  }
+}
 
 // State: Details & Content Understanding
 const selectedNode = ref(null);
@@ -103,7 +163,7 @@ const draftEffectiveBytes = ref(0);
 const savedDecisionsMap = ref(new Map()); // nodeId -> 'keep_once' | 'keep_path'
 
 // State: Plan, Approval (memory-only), Verification Budget & Action Review
-const budgetGib = ref(8);
+const lastPreviewBudgetIssue = ref(null);
 const activePlan = ref(null);
 const isPreparingPlan = ref(false);
 const isExecuting = ref(false);
@@ -182,20 +242,37 @@ const subsumedDraftIds = computed(() => {
 
 const totalDraftBytes = computed(() => draftEffectiveBytes.value);
 
+const previewNodeIds = computed(() => draftItems.value
+  .filter(item => !['MISSING', 'STALE_REPLACED', 'STALE_GENERATION'].includes(item.status))
+  .map(item => item.id || item.node_id));
+const previewGeneration = computed(() => overview.value?.generation || 1);
+const previewSelectionKey = computed(() => JSON.stringify([
+  session.value?.id, previewGeneration.value, policyRevision.value,
+  [...previewNodeIds.value].sort((a, b) => a - b),
+]));
+const previewBudgetIssue = computed(() => lastPreviewBudgetIssue.value?.selectionKey === previewSelectionKey.value
+  ? lastPreviewBudgetIssue.value
+  : null);
+
 const activeUnresolvedList = computed(() => {
   // Never nag the user with recovery banners while a normal operation is actively running.
   if (isScanning.value || isAnalyzing.value || isPreparingPlan.value || isExecuting.value) {
     return [];
   }
-  // Only surface user-facing recovery for mutating cleanup execution;
-  // read-only scan/analysis/preview pointers reconcile silently on mount.
+  const previewPtr = unresolvedPointers.value.preview;
   const execPtr = unresolvedPointers.value.execution;
-  if (!execPtr) return [];
-  return [{
+  const entries = [];
+  if (previewPtr) entries.push({
+    op: 'preview',
+    message: '上次计划核验状态待确认',
+    ptr: previewPtr,
+  });
+  if (execPtr) entries.push({
     op: 'execution',
     message: '上次清理操作未确认完成，点击同步最新结果',
     ptr: execPtr,
-  }];
+  });
+  return entries;
 });
 
 // Timer
@@ -318,8 +395,8 @@ async function checkActiveJobs() {
   try {
     const res = await spaceApi.getActiveJobs();
     activeJobs.value = res.jobs || [];
-    const running = activeJobs.value.find(j => ['RUNNING', 'QUEUED', 'PAUSED', 'PAUSING'].includes(j.status));
-    if (running && (!currentJob.value || !['RUNNING', 'PAUSED', 'PAUSING', 'QUEUED'].includes(currentJob.value.status))) {
+    const running = activeJobs.value.find(j => ['RUNNING', 'QUEUED', 'PAUSED', 'PAUSING', 'CANCELLING'].includes(j.status));
+    if (running && !isScanning.value) {
       conflictJob.value = running;
     } else if (!running) {
       conflictJob.value = null;
@@ -348,6 +425,8 @@ async function refreshEnvironment() {
 }
 
 function resetScope({ preservePointers = false, preserveMessages = false } = {}) {
+  abortInFlightQueries();
+  invalidateDetailsCache();
   ++activeScopeToken;
   ++activeDetailsReqToken;
   ++entriesRequestToken;
@@ -693,10 +772,13 @@ async function resumeScan() {
 
 async function cancelScan() {
   if (isCancelling.value) return;
+  const cancellingPreview = currentJob.value?.operation === 'preview';
   isCancelling.value = true;
   statusMessage.value = '正在向服务发送取消请求...';
   try {
     const res = await taskRunner.cancel();
+    // The preview owner clears its own recovery record and busy state after polling ends.
+    if (cancellingPreview) return;
     if (res?.cancelUncertain || res?.status === 'UNKNOWN') {
       stopTimer();
       currentJob.value = null;
@@ -737,13 +819,22 @@ async function attachToRunningJob(job) {
   errorMessage.value = '';
   statusMessage.value = '正在同步后台任务进度...';
   const scopeToken = activeScopeToken;
+  const isPreview = job.operation === 'preview';
+  if (isPreview) isPreparingPlan.value = true;
   currentJob.value = job;
   startTimer();
   try {
-    const finalJob = await taskRunner.attachJob(job.id);
+    const finalJob = await taskRunner.attachJob(job.id, job.operation);
     isCancelling.value = false;
     stopTimer();
     currentJob.value = null;
+
+    if (isPreview) {
+      const pointer = readRecoveryPointer('preview');
+      const selectionKey = pointer?.requestId === job.request_id ? pointer?.selectionKey : null;
+      await finishPreviewJob(finalJob, job.request_id, job.session_id, scopeToken, selectionKey);
+      return;
+    }
 
     if (finalJob?.operation === 'scan' && ['COMPLETED', 'FAILED', 'CANCELLED', 'INTERRUPTED'].includes(finalJob.status)) {
       clearMatchingRecoveryPointer('scan', finalJob.request_id);
@@ -767,6 +858,7 @@ async function attachToRunningJob(job) {
     currentJob.value = null;
     errorMessage.value = `连接后台任务失败: ${err.message}`;
   } finally {
+    if (isPreview) isPreparingPlan.value = false;
     stopTimer();
     await checkActiveJobs();
   }
@@ -807,6 +899,9 @@ async function terminateAllBackgroundJobs(targetJob = null) {
 async function loadUnits({ offset = 0, append = false, scopeToken = activeScopeToken } = {}) {
   if (!session.value) return;
   const sessionId = session.value.id;
+  if (unitsAbortController) unitsAbortController.abort();
+  const controller = new AbortController();
+  unitsAbortController = controller;
   const reqToken = ++unitsRequestToken;
   const requestedCat = unitCategoryFilter.value;
   const requestedQuery = filterText.value.trim();
@@ -819,6 +914,7 @@ async function loadUnits({ offset = 0, append = false, scopeToken = activeScopeT
       category: requestedCat !== 'all' ? requestedCat : null,
       q: requestedQuery || null,
       convergeProjects: true,
+      signal: controller.signal,
     });
     if (reqToken !== unitsRequestToken || scopeToken !== activeScopeToken || session.value?.id !== sessionId) return;
 
@@ -863,10 +959,14 @@ async function loadUnits({ offset = 0, append = false, scopeToken = activeScopeT
     const total = hasServerCounts ? res.total_count : overview.value?.units_count;
     hasMoreUnits.value = batch.length >= UNITS_PAGE_SIZE && (total == null || units.value.length < total);
   } catch (err) {
+    if (err?.isCancelled) return;
     if (reqToken === unitsRequestToken && scopeToken === activeScopeToken && session.value?.id === sessionId) {
       errorMessage.value = `加载用途单元失败: ${err.message}`;
     }
   } finally {
+    if (unitsAbortController === controller) {
+      unitsAbortController = null;
+    }
     if (reqToken === unitsRequestToken) {
       isLoadingUnits.value = false;
     }
@@ -907,7 +1007,6 @@ function handleEntrySortChange(nextSort) {
   const normalized = nextSort || 'size_desc';
   if (entrySortBy.value === normalized) return;
   entrySortBy.value = normalized;
-  entries.value = [];
   nextCursor.value = null;
   loadEntries(null);
 }
@@ -934,6 +1033,9 @@ async function loadEntries(cursor = null, { scopeToken = activeScopeToken } = {}
     : (dirKindFilter.value === 'dir' ? 'dir' : null);
   const sortVal = entrySortBy.value || 'size_desc';
 
+  if (entriesAbortController) entriesAbortController.abort();
+  const controller = new AbortController();
+  entriesAbortController = controller;
   const reqToken = ++entriesRequestToken;
   isLoadingEntries.value = true;
   try {
@@ -945,6 +1047,7 @@ async function loadEntries(cursor = null, { scopeToken = activeScopeToken } = {}
       limit: 50,
       parentId: parent,
       kind,
+      signal: controller.signal,
     });
     if (
       reqToken !== entriesRequestToken ||
@@ -958,10 +1061,14 @@ async function loadEntries(cursor = null, { scopeToken = activeScopeToken } = {}
     entries.value = cursor ? [...entries.value, ...items] : items;
     nextCursor.value = res.next_cursor || null;
   } catch (err) {
+    if (err?.isCancelled) return;
     if (reqToken === entriesRequestToken && scopeToken === activeScopeToken && session.value?.id === sessionId && activeTab.value === tab) {
       errorMessage.value = `加载条目失败: ${err.message}`;
     }
   } finally {
+    if (entriesAbortController === controller) {
+      entriesAbortController = null;
+    }
     if (reqToken === entriesRequestToken) {
       isLoadingEntries.value = false;
     }
@@ -1123,6 +1230,12 @@ async function toggleDraft(node) {
   const inDraft = draftNodeIds.value.has(nid);
   const action = inDraft ? 'deselect' : 'select';
 
+  // Optimistic checkbox feedback (reconciled by backend response; rolled back on error)
+  const optimisticIds = new Set(draftNodeIds.value);
+  if (inDraft) optimisticIds.delete(nid);
+  else optimisticIds.add(nid);
+  draftNodeIds.value = optimisticIds;
+
   try {
     const res = await spaceApi.saveDecisions(targetSessionId, {
       requestId: `dec_${Date.now()}`,
@@ -1136,6 +1249,10 @@ async function toggleDraft(node) {
     }
   } catch (err) {
     if (scopeToken === activeScopeToken) {
+      const rollbackIds = new Set(draftNodeIds.value);
+      if (inDraft) rollbackIds.add(nid);
+      else rollbackIds.delete(nid);
+      draftNodeIds.value = rollbackIds;
       errorMessage.value = `更新待处理清单失败: ${err.message}`;
     }
   }
@@ -1274,7 +1391,8 @@ async function saveDecision({ action, node }) {
       clearInMemoryApproval();
     }
 
-    await selectNode(node);
+    invalidateDetailsCache(targetSessionId, node.id);
+    await selectNode(node, { forceRefresh: true });
   } catch (err) {
     if (scopeToken === activeScopeToken) {
       errorMessage.value = `保存决策失败: ${err.message}`;
@@ -1284,13 +1402,17 @@ async function saveDecision({ action, node }) {
 
 // Details & Content Understanding (with unresolved pointer gating & close-safe isolation)
 function closeDetails() {
+  if (detailsAbortController) {
+    detailsAbortController.abort();
+    detailsAbortController = null;
+  }
   ++activeDetailsReqToken;
   selectedNode.value = null;
   selectedNodeDetails.value = null;
   isLoadingDetails.value = false;
 }
 
-async function selectNode(node) {
+async function selectNode(node, { forceRefresh = false } = {}) {
   selectedNode.value = node;
   if (!session.value || !node?.id) {
     selectedNodeDetails.value = null;
@@ -1300,10 +1422,27 @@ async function selectNode(node) {
   const sessionId = session.value.id;
   const nodeId = node.id;
   const scopeToken = activeScopeToken;
+  if (detailsAbortController) {
+    detailsAbortController.abort();
+    detailsAbortController = null;
+  }
   const token = ++activeDetailsReqToken;
+
+  if (!forceRefresh) {
+    const cached = getCachedDetails(sessionId, nodeId);
+    if (cached) {
+      selectedNodeDetails.value = cached;
+      isLoadingDetails.value = false;
+      return;
+    }
+  }
+
+  const controller = new AbortController();
+  detailsAbortController = controller;
   isLoadingDetails.value = true;
   try {
-    const details = await spaceApi.getNodeDetails(sessionId, nodeId);
+    const details = await spaceApi.getNodeDetails(sessionId, nodeId, { signal: controller.signal });
+    setCachedDetails(sessionId, nodeId, details);
     if (
       token === activeDetailsReqToken &&
       scopeToken === activeScopeToken &&
@@ -1313,6 +1452,7 @@ async function selectNode(node) {
       selectedNodeDetails.value = details;
     }
   } catch (err) {
+    if (err?.isCancelled) return;
     if (
       token === activeDetailsReqToken &&
       scopeToken === activeScopeToken &&
@@ -1323,6 +1463,9 @@ async function selectNode(node) {
       errorMessage.value = `加载对象详情失败: ${err.message}`;
     }
   } finally {
+    if (detailsAbortController === controller) {
+      detailsAbortController = null;
+    }
     if (token === activeDetailsReqToken) {
       isLoadingDetails.value = false;
     }
@@ -1363,12 +1506,14 @@ async function handleRequestAnalysis({ nodeId, question, cloudMode }) {
     const completed = await analysisRunner.runJob(Promise.resolve(job));
     if (completed?.status === 'COMPLETED') {
       clearMatchingRecoveryPointer('analysis', reqId);
+      invalidateDetailsCache(targetSessionId, nodeId);
       if (
         scopeToken === activeScopeToken &&
         session.value?.id === targetSessionId &&
         selectedNode.value?.id === nodeId
       ) {
         const updated = await spaceApi.getNodeDetails(targetSessionId, nodeId);
+        setCachedDetails(targetSessionId, nodeId, updated);
         if (
           scopeToken === activeScopeToken &&
           session.value?.id === targetSessionId &&
@@ -1427,24 +1572,31 @@ function applyPlanReceipts(updatedPlan, execMetrics = {}) {
   };
 }
 
-async function createPreviewPlan() {
-  if (draftItems.value.length === 0 || !session.value) return;
+async function retryPreviewWithMoreBudget() {
+  const retryGib = previewBudgetIssue.value?.retryGib;
+  if (retryGib) await createPreviewPlan(retryGib);
+}
+
+async function createPreviewPlan(budgetGib = null) {
+  if (isPreparingPlan.value || draftItems.value.length === 0 || !session.value) return;
 
   const existingPreviewPtr = readRecoveryPointer('preview');
   if (existingPreviewPtr) {
-    errorMessage.value = '存在未确认状态的回收计划请求，请先点击「查询原任务状态 (GET)」对账，禁止重复提交或覆盖原请求。';
+    errorMessage.value = '还有待确认的计划核验，请先点击「同步最新结果」。';
     syncUnresolvedPointers();
     return;
   }
 
-  const validItems = draftItems.value.filter(it => it.status !== 'MISSING' && it.status !== 'STALE_REPLACED' && it.status !== 'STALE_GENERATION');
-  if (validItems.length === 0) {
+  const nodeIds = previewNodeIds.value;
+  if (nodeIds.length === 0) {
     errorMessage.value = '待处理清单中的项目均已失效或过期，请清理后重新选择。';
     return;
   }
 
   isPreparingPlan.value = true;
+  lastPreviewBudgetIssue.value = null;
   errorMessage.value = '';
+  statusMessage.value = '';
   executionReceipts.value = [];
   executionSummary.value = null;
   executionRecoveryPending.value = false;
@@ -1453,85 +1605,107 @@ async function createPreviewPlan() {
   const targetSessionId = session.value.id;
   const scopeToken = activeScopeToken;
   const reqId = `preview_${Date.now()}`;
+  const selectionKey = previewSelectionKey.value;
+  const pointer = { sessionId: targetSessionId, requestId: reqId, selectionKey };
+  let previewJobId = null;
 
   try {
-    const nodeIds = validItems.map(it => it.id || it.node_id);
     const pRev = policyRevision.value || overview.value?.policy_revision || 1;
 
-    saveRecoveryPointer('preview', { sessionId: targetSessionId, requestId: reqId });
+    saveRecoveryPointer('preview', pointer);
 
     const prevJob = await spaceApi.createPreviewJob(targetSessionId, {
       requestId: reqId,
-      generation: overview.value?.generation || 1,
+      generation: previewGeneration.value,
       nodeIds,
       policyRevision: pRev,
-      budgetGib: budgetGib.value,
+      budgetGib,
       background: true,
     });
 
-    const actualPrevJobId = prevJob?.job_id || prevJob?.id;
-    if (actualPrevJobId) {
-      saveRecoveryPointer('preview', {
-        sessionId: targetSessionId,
-        requestId: reqId,
-        jobId: actualPrevJobId,
-      });
+    previewJobId = prevJob?.job_id || prevJob?.id;
+    if (previewJobId) {
+      saveRecoveryPointer('preview', { ...pointer, jobId: previewJobId });
     }
 
+    startTimer();
     const completed = await taskRunner.runJob(Promise.resolve(prevJob));
-    if (scopeToken !== activeScopeToken || session.value?.id !== targetSessionId) {
-      if (completed && ['COMPLETED', 'FAILED', 'CANCELLED', 'INTERRUPTED'].includes(completed.status)) {
-        clearMatchingRecoveryPointer('preview', reqId);
-      }
-      return;
-    }
-
-    if (!completed || completed.status !== 'COMPLETED') {
-      if (completed?.status === 'FAILED' || completed?.status === 'CANCELLED') {
-        clearMatchingRecoveryPointer('preview', reqId);
-      }
-      throw new Error(completed?.error?.message || '生成计划失败');
-    }
-
-    const previewMetrics = completed.metrics || completed.result || {};
-    let planId = previewMetrics.plan_id || previewMetrics.id || completed.result?.plan_id || completed.payload?.plan_id;
-
-    if (!planId && completed.id) {
-      const refreshedJob = await spaceApi.getJob(completed.id);
-      if (scopeToken !== activeScopeToken || session.value?.id !== targetSessionId) return;
-      const refMetrics = refreshedJob?.metrics || refreshedJob?.result || {};
-      planId = refMetrics.plan_id || refMetrics.id;
-    }
-
-    if (!planId) {
-      clearMatchingRecoveryPointer('preview', reqId);
-      throw new Error('预览任务已完成但未能解析出有效的回收计划 ID，拒绝打开空确认页面');
-    }
-
-    const loadedPlan = await spaceApi.getPlan(planId);
-    if (scopeToken !== activeScopeToken || session.value?.id !== targetSessionId) return;
-
-    if (!loadedPlan) {
-      throw new Error(`无法获取回收计划 ${planId} 的详细信息`);
-    }
-    if (previewMetrics.subsumed_count != null) {
-      loadedPlan.subsumed_count = previewMetrics.subsumed_count;
-    }
-
-    activePlan.value = loadedPlan;
-    syncApprovalFlag();
-    showActionReview.value = true;
-    clearMatchingRecoveryPointer('preview', reqId);
+    await finishPreviewJob(completed, reqId, targetSessionId, scopeToken, selectionKey);
   } catch (err) {
-    if (err.status && err.status >= 400 && err.status < 500 && err.status !== 403) {
+    if (!previewJobId && err.status && err.status >= 400 && err.status < 500 && err.status !== 403) {
       clearMatchingRecoveryPointer('preview', reqId);
     }
     if (scopeToken === activeScopeToken) {
-      errorMessage.value = `生成移入回收站计划失败: ${err.message}`;
+      errorMessage.value = `生成回收计划失败：${err.message}`;
     }
   } finally {
+    if (previewJobId && currentJob.value?.id === previewJobId) {
+      currentJob.value = null;
+      isCancelling.value = false;
+      stopTimer();
+    }
     isPreparingPlan.value = false;
   }
+}
+
+function rememberPreviewBudgetIssue(error, selectionKey) {
+  if (error?.code !== 'CONTENT_BYTE_BUDGET_EXCEEDED' || !selectionKey) return false;
+  const { limit_bytes: limitBytes, minimum_bytes: minimumBytes } = error;
+  if (!Number.isSafeInteger(limitBytes) || !Number.isSafeInteger(minimumBytes) || minimumBytes <= limitBytes) return false;
+  const retryGib = [32, 128].find(gib => gib * 1024 ** 3 >= minimumBytes);
+  lastPreviewBudgetIssue.value = { selectionKey, limitBytes, minimumBytes, retryGib };
+  return true;
+}
+
+async function finishPreviewJob(completed, reqId, targetSessionId, scopeToken, selectionKey) {
+  if (['FAILED', 'CANCELLED', 'INTERRUPTED'].includes(completed?.status)) {
+    clearMatchingRecoveryPointer('preview', reqId);
+  }
+  if (scopeToken !== activeScopeToken) return;
+  if (completed?.status === 'CANCELLED') {
+    statusMessage.value = '计划核验已取消。';
+    return;
+  }
+  if (completed?.status !== 'COMPLETED') {
+    statusMessage.value = '';
+    if (rememberPreviewBudgetIssue(completed?.error, selectionKey)) return;
+    throw new Error(completed?.error?.message || '未能确认计划核验结果');
+  }
+  if (session.value?.id !== targetSessionId) {
+    statusMessage.value = '计划核验已完成，可同步最新结果。';
+    return;
+  }
+
+  const previewMetrics = completed.metrics || completed.result || {};
+  let planId = previewMetrics.plan_id || previewMetrics.id || completed.result?.plan_id || completed.payload?.plan_id;
+
+  if (!planId && completed.id) {
+    const refreshedJob = await spaceApi.getJob(completed.id);
+    if (scopeToken !== activeScopeToken || session.value?.id !== targetSessionId) return;
+    const refMetrics = refreshedJob?.metrics || refreshedJob?.result || {};
+    planId = refMetrics.plan_id || refMetrics.id;
+  }
+
+  if (!planId) {
+    clearMatchingRecoveryPointer('preview', reqId);
+    throw new Error('核验任务已完成，但服务没有返回有效的计划编号。');
+  }
+
+  const loadedPlan = await spaceApi.getPlan(planId);
+  if (scopeToken !== activeScopeToken || session.value?.id !== targetSessionId) return;
+
+  if (!loadedPlan) {
+    throw new Error(`无法获取回收计划 ${planId} 的详细信息`);
+  }
+  if (previewMetrics.subsumed_count != null) {
+    loadedPlan.subsumed_count = previewMetrics.subsumed_count;
+  }
+
+  activePlan.value = loadedPlan;
+  syncApprovalFlag();
+  showActionReview.value = true;
+  clearMatchingRecoveryPointer('preview', reqId);
+  statusMessage.value = '';
 }
 
 async function finishExecutionFromPlan(planId, targetSessionId, scopeToken, execMetrics = {}) {
@@ -1828,7 +2002,7 @@ async function reconcilePointer(op) {
       return;
     }
 
-    if (['RUNNING', 'QUEUED', 'PAUSED', 'PAUSING'].includes(job.status)) {
+    if (['RUNNING', 'QUEUED', 'PAUSED', 'PAUSING', 'CANCELLING'].includes(job.status)) {
       if (op === 'scan') {
         await attachToRunningJob(job);
       } else {
@@ -1839,7 +2013,7 @@ async function reconcilePointer(op) {
     }
 
     if (job.status === 'COMPLETED') {
-      clearMatchingRecoveryPointer(op, ptr.requestId);
+      if (op !== 'preview') clearMatchingRecoveryPointer(op, ptr.requestId);
       if (op === 'scan') {
         const targetSess = await spaceApi.getSession(ptr.sessionId).catch(() => ({ id: ptr.sessionId, root_path: ptr.rootPath }));
         await loadExistingSession(targetSess, { preservePointers: true, preserveMessages: true });
@@ -1865,6 +2039,7 @@ async function reconcilePointer(op) {
           clearInMemoryApproval();
           showActionReview.value = true;
         }
+        clearMatchingRecoveryPointer('preview', ptr.requestId);
       } else if (op === 'execution') {
         executionRecoveryPending.value = false;
         const planId = ptr.planId || job.metrics?.plan_id;
@@ -1883,7 +2058,11 @@ async function reconcilePointer(op) {
     if (['FAILED', 'CANCELLED', 'INTERRUPTED'].includes(job.status)) {
       clearMatchingRecoveryPointer(op, ptr.requestId);
       if (op === 'execution') executionRecoveryPending.value = false;
-      errorMessage.value = `先前任务已结束 (${job.status}): ${job.error?.message || '请查看后重试'}`;
+      if (op === 'preview' && job.status === 'CANCELLED') {
+        statusMessage.value = '计划核验已取消。';
+      } else if (op !== 'preview' || !rememberPreviewBudgetIssue(job.error, ptr.selectionKey)) {
+        errorMessage.value = `先前任务已结束 (${job.status}): ${job.error?.message || '请查看后重试'}`;
+      }
     }
   } catch (err) {
     errorMessage.value = `查询原任务状态失败: ${err.message}`;
@@ -1952,9 +2131,7 @@ onMounted(async () => {
   } catch {
     // Connect on demand
   }
-  await loadVolumes();
-  await checkActiveJobs();
-  await loadSavedSessions();
+  await Promise.all([loadVolumes(), checkActiveJobs(), loadSavedSessions()]);
 
   let recoveredOwningSessionId = null;
   let recoveredPlan = null;
@@ -2025,10 +2202,13 @@ onMounted(async () => {
             recoveredOwningSessionId = recoveredPlan?.session_id || parsed.sessionId;
             clearMatchingRecoveryPointer('preview', parsed.requestId);
           }
-        } else if (['RUNNING', 'QUEUED'].includes(prevJob.status)) {
+        } else if (['RUNNING', 'QUEUED', 'CANCELLING'].includes(prevJob.status)) {
           conflictJob.value = prevJob;
-        } else if (prevJob.status === 'FAILED') {
-          errorMessage.value = prevJob.error?.message || '先前的预览任务失败';
+        } else if (['FAILED', 'CANCELLED', 'INTERRUPTED'].includes(prevJob.status)) {
+          if (prevJob.status === 'CANCELLED') statusMessage.value = '计划核验已取消。';
+          else if (!rememberPreviewBudgetIssue(prevJob.error, parsed.selectionKey)) {
+            errorMessage.value = prevJob.error?.message || '上次计划核验未完成。';
+          }
           clearMatchingRecoveryPointer('preview', parsed.requestId);
         }
       } else if (readFailed) {
@@ -2103,6 +2283,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   stopTimer();
+  abortInFlightQueries();
 });
 </script>
 
@@ -2155,7 +2336,7 @@ onUnmounted(() => {
       @open-plan-review="showActionReview = true"
     />
 
-    <!-- Execution Recovery Strip (only shown for unresolved cleanup execution when idle) -->
+    <!-- Plan verification and execution recovery -->
     <div v-if="activeUnresolvedList.length > 0" class="top-banner recovery" role="region" aria-label="清理结果同步">
       <AppIcon name="history" :size="14" />
       <div class="recovery-items">
@@ -2290,10 +2471,10 @@ onUnmounted(() => {
       :draft-items="draftItems"
       :has-subsumed="subsumedDraftIds.size > 0"
       :subsumed-count="subsumedDraftIds.size"
-      :budget-gib="budgetGib"
+      :preview-budget-issue="previewBudgetIssue"
       :is-preparing-plan="isPreparingPlan"
-      @update:budget-gib="budgetGib = $event"
-      @create-preview="createPreviewPlan"
+      @create-preview="createPreviewPlan()"
+      @retry-preview="retryPreviewWithMoreBudget"
       @clear-draft="clearDraft"
       @remove-item="removeDraftItem"
     />

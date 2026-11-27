@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed } from 'vue';
+import { ref, computed, watch, onUnmounted } from 'vue';
 import AppIcon from './AppIcon.vue';
 import { basenameFromPath, formatBytes, formatNumber } from '../utils/format.js';
 import { getCategoryMeta, getNodeKindMeta } from '../utils/labels.js';
@@ -81,6 +81,53 @@ const effectiveFilteredUnitsTotal = computed(() => (
 ));
 
 const isInSubdir = computed(() => props.activeTab === 'dirs' && props.breadcrumbs.length > 1);
+
+const localFilterText = ref(props.filterText || '');
+let searchDebounceTimer = null;
+
+watch(
+  () => props.filterText,
+  (val) => {
+    const next = String(val ?? '');
+    if (next !== localFilterText.value) {
+      localFilterText.value = next;
+    }
+  }
+);
+
+function handleSearchInput(event) {
+  const val = String(event?.target?.value ?? '');
+  localFilterText.value = val;
+  if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+  searchDebounceTimer = setTimeout(() => {
+    searchDebounceTimer = null;
+    emit('update:filterText', val);
+  }, 250);
+}
+
+function handleSearchClear() {
+  if (searchDebounceTimer) {
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+  localFilterText.value = '';
+  emit('update:filterText', '');
+}
+
+function handleSearchEnter() {
+  if (searchDebounceTimer) {
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+  emit('update:filterText', localFilterText.value);
+}
+
+onUnmounted(() => {
+  if (searchDebounceTimer) {
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+});
 
 const searchPlaceholder = computed(() => {
   if (props.activeTab === 'units' && isServerUnitSearch.value) return '搜索全部用途单元...';
@@ -358,17 +405,18 @@ function handleToggleDraft(item, event) {
         >
           <AppIcon name="search" :size="13" class="search-ico" />
           <input
-            :value="filterText"
-            @input="$emit('update:filterText', $event.target.value)"
+            :value="localFilterText"
+            @input="handleSearchInput"
+            @keydown.enter="handleSearchEnter"
             :placeholder="searchPlaceholder"
             class="filter-input"
             :aria-label="searchPlaceholder"
           />
           <button
-            v-if="filterText"
+            v-if="localFilterText"
             type="button"
             class="filter-clear-btn"
-            @click="$emit('update:filterText', '')"
+            @click="handleSearchClear"
             aria-label="清除筛选"
           >
             <AppIcon name="close" :size="11" />

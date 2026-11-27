@@ -23,6 +23,7 @@ const emit = defineEmits([
 ]);
 
 const customQuestion = ref('');
+const advisoriesOpen = ref(false);
 const detailOpen = ref(false);
 const factsOpen = ref(false);
 const aiOpen = ref(false);
@@ -49,6 +50,7 @@ let lastScopeSessionId = props.node?.session_id ?? effectiveDetails.value?.sessi
 let lastScopeGeneration = props.node?.generation ?? effectiveDetails.value?.generation ?? null;
 
 function resetDisclosureState() {
+  advisoriesOpen.value = false;
   detailOpen.value = false;
   factsOpen.value = false;
   aiOpen.value = false;
@@ -305,8 +307,6 @@ const hasDetailedContent = computed(() => {
     recovery.value ||
     evidenceRefs.value.length > 0 ||
     blockers.value.length > 0 ||
-    warnings.value.length > 0 ||
-    unknowns.value.length > 0 ||
     isStale.value
   );
 });
@@ -321,24 +321,11 @@ const hasFactsOrSamples = computed(() => {
   );
 });
 
-const unconfirmedSummaryText = computed(() => {
-  const uCount = unknowns.value.length;
-  const wCount = warnings.value.length;
-  if (uCount > 0 && wCount > 0) {
-    return `仍有 ${uCount} 项未确认事项及 ${wCount} 条提醒，详情可展开查看`;
-  }
-  if (uCount > 0) {
-    return `仍有 ${uCount} 项未确认事项，清理前可展开查看`;
-  }
-  if (wCount > 0) {
-    return `有 ${wCount} 条待核对提醒，详情可展开查看`;
-  }
-  return '';
-});
-
 function handleDetailToggle(section, event) {
   const nextOpen = Boolean(event?.target?.open);
-  if (section === 'detail') {
+  if (section === 'advisories') {
+    advisoriesOpen.value = nextOpen;
+  } else if (section === 'detail') {
     detailOpen.value = nextOpen;
   } else if (section === 'facts') {
     factsOpen.value = nextOpen;
@@ -501,12 +488,32 @@ function handleLocalRefresh() {
         </div>
       </div>
 
-      <div v-if="unconfirmedSummaryText" class="callout callout-amber">
-        <AppIcon name="alert" :size="13" class="callout-ico" />
-        <div class="callout-body">
-          <span>{{ unconfirmedSummaryText }}</span>
+      <details
+        v-if="unknowns.length || warnings.length"
+        class="detail-disclosure advisory-disclosure"
+        :open="advisoriesOpen"
+        @toggle="handleDetailToggle('advisories', $event)"
+      >
+        <summary class="disclosure-summary" :aria-expanded="advisoriesOpen ? 'true' : 'false'">
+          <span class="disclosure-left">
+            <AppIcon :name="advisoriesOpen ? 'chevron-down' : 'chevron-right'" :size="13" class="disclosure-chev" />
+            <span v-if="unknowns.length">清理前建议确认（{{ unknowns.length }} 项）</span>
+            <span v-else>清理提醒（{{ warnings.length }} 条）</span>
+          </span>
+          <span v-if="unknowns.length && warnings.length" class="disclosure-meta">另有 {{ warnings.length }} 条提醒</span>
+        </summary>
+        <div class="disclosure-body">
+          <ul v-if="unknowns.length" class="advisory-list">
+            <li v-for="(item, index) in unknowns" :key="index">{{ item }}</li>
+          </ul>
+          <div v-if="warnings.length" class="callout callout-amber">
+            <AppIcon name="alert" :size="13" class="callout-ico" />
+            <ul class="callout-list">
+              <li v-for="(item, index) in warnings" :key="index">{{ item }}</li>
+            </ul>
+          </div>
         </div>
-      </div>
+      </details>
 
       <!-- Primary Actions -->
       <div class="actions-row">
@@ -634,20 +641,6 @@ function handleLocalRefresh() {
                 </template>
               </div>
             </div>
-          </div>
-
-          <div v-if="warnings.length > 0" class="callout callout-amber">
-            <AppIcon name="alert" :size="13" class="callout-ico" />
-            <ul class="callout-list">
-              <li v-for="(w, wIdx) in warnings" :key="wIdx">{{ w }}</li>
-            </ul>
-          </div>
-
-          <div v-if="unknowns.length > 0" class="unknowns-box">
-            <div class="unknowns-title">清理前建议确认</div>
-            <ul class="unknowns-list">
-              <li v-for="(u, uIdx) in unknowns" :key="uIdx">{{ u }}</li>
-            </ul>
           </div>
 
           <div v-if="evidenceRefs.length > 0" class="refs-row">
@@ -1232,25 +1225,11 @@ function handleLocalRefresh() {
   color: var(--text-muted);
 }
 
-.unknowns-box {
-  background: var(--bg-subtle);
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-md);
-  padding: 7px 9px;
-}
-
-.unknowns-title {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text-secondary);
-  margin-bottom: 3px;
-}
-
-.unknowns-list {
+.advisory-list {
   margin: 0;
   padding-left: 16px;
   font-size: 11px;
-  color: var(--text-muted);
+  color: var(--text-secondary);
   line-height: 1.45;
 }
 

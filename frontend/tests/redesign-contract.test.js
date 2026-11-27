@@ -414,6 +414,34 @@ test('ScopeBar SFC keeps cloud toggle & history reachable when hasOverview=true 
   assert.ok(!scanHtml.includes('50%'), 'Must NEVER fabricate 50% from logical_bytes / volume.used_bytes');
 });
 
+test('ScopeBar shows preview bytes and cancellation acknowledgement without scan copy', async () => {
+  const preview = {
+    id: 'job_preview', operation: 'preview', status: 'RUNNING',
+    metrics: { stage: 'hashing', bytes_read: 1024 ** 3, entries_checked: 32,
+      current_path: 'candidate', target_index: 1, targets_total: 1 },
+  };
+  const render = currentJob => compileAndMountSfc('ScopeBar.vue', {
+    hasOverview: true, isScanning: true, currentJob, connectionOk: true,
+    cloudAuthorized: false, savedSessions: [], isCancelling: false, elapsedSeconds: 3,
+    customPath: '', selectedRoot: 'D:\\',
+    overview: { coverage_status: 'COMPLETE' }, hasActivePlan: false, conflictJob: null, scanSpeed: 0,
+  }).renderHtml();
+  const running = await render(preview);
+  assert.match(running, /正在读取并核验文件内容/);
+  assert.match(running, /已读取.*1(?:\.\d+)? GiB/s);
+  assert.match(running, />取消</);
+  assert.doesNotMatch(running, /初始化扫描队列|持续流式入库/);
+
+  const metadata = await render({ ...preview, metrics: { ...preview.metrics, stage: 'metadata', bytes_read: 0 } });
+  assert.match(metadata, /正在核对文件和目录/);
+  assert.match(metadata, /已检查.*32/s);
+  assert.doesNotMatch(metadata, /已读取/);
+
+  const cancelling = await render({ ...preview, status: 'CANCELLING' });
+  assert.match(cancelling, /已请求取消，等待当前操作返回/);
+  assert.match(cancelling, /<button[^>]*disabled[^>]*>.*?取消中/s);
+});
+
 test('FileDetails SFC renders real {id,text} facts, Chinese recommendations, blockers, unknowns, refs, bytes_read and null tokens', async () => {
   const { renderHtml } = compileAndMountSfc('FileDetails.vue', {
     node: { id: 12, name: 'node_modules', relative_path: 'apps/web/node_modules', kind: 'dir', size_bytes: 1048576 },
@@ -507,7 +535,7 @@ test('DecisionBar SFC displays backend effective counts, avoids freed-space clai
     ],
     hasSubsumed: true,
     subsumedCount: 1,
-    budgetGib: 8,
+    previewBudgetIssue: null,
     isPreparingPlan: false,
   });
 
@@ -519,7 +547,23 @@ test('DecisionBar SFC displays backend effective counts, avoids freed-space clai
   assert.ok(html.includes('已被父项合并'));
   assert.ok(html.includes('目标已消失'));
   assert.ok(html.includes('移除'));
+  assert.doesNotMatch(html, /核验上限|提高到/);
   assert.equal(events.length, 0);
+});
+
+test('DecisionBar adds a retry choice only when the byte-budget issue has a higher supported limit', async () => {
+  const gib = 1024 ** 3;
+  const render = previewBudgetIssue => compileAndMountSfc('DecisionBar.vue', {
+    draftCount: 1, draftBytes: 9 * gib, draftItems: [{ node_id: 1, status: 'VALID' }],
+    hasSubsumed: false, subsumedCount: 0, isPreparingPlan: false, previewBudgetIssue,
+  }).renderHtml();
+  const withRetry = await render({ limitBytes: 8 * gib, minimumBytes: 9 * gib, retryGib: 32 });
+  assert.match(withRetry, /本次核验上限为 8\.00 GiB/);
+  assert.match(withRetry, /缩小范围/);
+  assert.match(withRetry, /本次提高到 32 GiB 并重试/);
+  const noSupportedLimit = await render({ limitBytes: 128 * gib, minimumBytes: 129 * gib });
+  assert.match(noSupportedLimit, /缩小范围/);
+  assert.doesNotMatch(noSupportedLimit, /提高到/);
 });
 
 test('ActionReview SFC hides execute button on missing approval token or recovery pending and shows expiry', async () => {
@@ -543,7 +587,8 @@ test('ActionReview SFC hides execute button on missing approval token or recover
 
   const { renderHtml: renderApprovedWithToken, setupState: s2 } = compileAndMountSfc('ActionReview.vue', {
     visible: true,
-    plan: { id: 'p_app', status: 'APPROVED', total_items: 1, total_bytes: 1024, policy_revision: 1, expires_at: futureIso, items: [] },
+    rootPath: 'D:\\work',
+    plan: { id: 'p_app', status: 'APPROVED', total_items: 1, total_bytes: 1024, policy_revision: 1, expires_at: futureIso, items: [], verification_mode: 'metadata' },
     isExecuting: false,
     receipts: [],
     executionSummary: null,
@@ -553,6 +598,8 @@ test('ActionReview SFC hides execute button on missing approval token or recover
   s2.confirmChecked.value = true;
   const html2 = await renderApprovedWithToken();
   assert.ok(html2.includes('重试移入回收站'));
+  assert.match(html2, /核对对象身份、文件元数据和目录子项/);
+  assert.doesNotMatch(html2, /内容核验预算/);
   assert.equal(s2.canConfirm.value, true);
 
   const { renderHtml: renderPendingRec } = compileAndMountSfc('ActionReview.vue', {

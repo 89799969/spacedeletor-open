@@ -141,6 +141,32 @@ def test_same_content_replacement_detected(tmp_path):
             verifier.verify_file(fpath, tampered_binding)
 
 
+def test_cancel_during_metadata_recheck_preserves_selected_directory(plan_test_env, monkeypatch):
+    root, store, mgr = plan_test_env
+    target = store.get_node_by_path("s_hard", 1, "dir_a")
+    plan = mgr.create_preview("s_hard", "metadata-preview", 1, [target.id], 1)
+    approval = mgr.approve_plan(plan.id, "metadata-approve", 1)
+    cancelled = False
+    metadata_stat = ContentBindingVerifier._metadata_stat
+
+    def cancel_after_first_child(path):
+        nonlocal cancelled
+        st = metadata_stat(path)
+        if path.parent == root / "dir_a":
+            cancelled = True
+        return st
+
+    monkeypatch.setattr(ContentBindingVerifier, "_metadata_stat", staticmethod(cancel_after_first_child))
+    result = mgr.execute_plan(
+        plan.id, "metadata-execute", approval["approval_token"], 1,
+        simulate_recycler=True, is_cancelled=lambda: cancelled,
+    )
+    assert result["status"] == "CANCELLED"
+    assert result["items_cancelled"] == 1
+    assert store.get_plan_items(plan.id)[0].status == ItemStatus.CANCELLED
+    assert {p.name for p in (root / "dir_a").iterdir()} == {"file_1.txt", "file_2.txt"}
+
+
 def test_recycler_exception_recorded_as_unknown(plan_test_env):
     """Once OS mutation begins, an exception from the recycler records UNKNOWN, not FAILED."""
     root, store, mgr = plan_test_env
@@ -335,6 +361,7 @@ def test_root_replaced_by_junction_rejected_at_execution_boundary(tmp_path):
         # 5. Execute plan: MUST be rejected with ProtectionViolation before recycler is touched
         with pytest.raises(ProtectionViolation):
             mgr.execute_plan(plan.id, "req-exec-junc", token, 1, simulate_recycler=True)
+        assert store.get_plan(plan.id).status == PlanStatus.FAILED
 
         # 6. Verify sample file still exists untouched in moved_files
         assert (moved_files / "sample.txt").exists()

@@ -10,6 +10,9 @@ METADATA_VERSION = "space-meta-v1"
 RECOGNITION_VERSION = "space-rec-v1"
 CONTENT_BINDING_FILE_V1 = "space-file-sha256-v1"
 CONTENT_BINDING_TREE_V1 = "space-tree-sha256-v1"
+METADATA_BINDING_FILE_V1 = "space-file-metadata-v1"
+METADATA_BINDING_TREE_V1 = "space-tree-metadata-v1"
+METADATA_BINDING_TREE_V2 = "space-tree-metadata-v2"
 
 # Shared in-process execution lock across all space and workspace cleanup operations
 GLOBAL_EXECUTION_LOCK = threading.Lock()
@@ -194,6 +197,10 @@ class PlanRecord:
     created_at: str
     updated_at: str
     content_budget_bytes: int = 8 * 1024 * 1024 * 1024
+
+    @property
+    def verification_mode(self) -> str:
+        return "content_hash" if self.content_budget_bytes else "metadata"
 
 
 @dataclass

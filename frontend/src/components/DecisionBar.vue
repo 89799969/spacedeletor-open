@@ -10,13 +10,13 @@ const props = defineProps({
   draftItems: { type: Array, default: () => [] },
   hasSubsumed: { type: Boolean, default: false },
   subsumedCount: { type: Number, default: 0 },
-  budgetGib: { type: Number, default: 8 },
+  previewBudgetIssue: { type: Object, default: null },
   isPreparingPlan: { type: Boolean, default: false },
 });
 
 const emit = defineEmits([
-  'update:budgetGib',
   'create-preview',
+  'retry-preview',
   'clear-draft',
   'remove-item',
 ]);
@@ -41,6 +41,25 @@ function itemStatusInfo(item) {
 
 <template>
   <div v-if="totalSelectedCount > 0 || draftCount > 0" class="decision-dock">
+    <div v-if="previewBudgetIssue && !isPreparingPlan" class="budget-notice">
+      <p role="status">
+        本次核验上限为 {{ formatBytes(previewBudgetIssue.limitBytes) }}，
+        所选内容至少需要读取 {{ formatBytes(previewBudgetIssue.minimumBytes) }}。
+      </p>
+      <div class="budget-actions">
+        <button v-if="!listExpanded" type="button" class="sd-btn sd-btn-sm" @click="listExpanded = true">
+          缩小范围
+        </button>
+        <button
+          v-if="previewBudgetIssue.retryGib"
+          type="button"
+          class="sd-btn sd-btn-sm"
+          @click="$emit('retry-preview')"
+        >
+          本次提高到 {{ previewBudgetIssue.retryGib }} GiB 并重试
+        </button>
+      </div>
+    </div>
     <!-- Expandable Pending Items Drawer -->
     <div v-if="listExpanded && draftItems.length > 0" class="draft-popover" role="region" aria-label="待处理对象明细">
       <div class="popover-head">
@@ -104,21 +123,6 @@ function itemStatusInfo(item) {
       </div>
 
       <div class="bar-right">
-        <label class="budget-box" title="预览与执行前执行全文内容哈希核验的读取上限">
-          <AppIcon name="shield" :size="12" />
-          <span class="budget-lbl">核验上限</span>
-          <select
-            :value="budgetGib"
-            @change="$emit('update:budgetGib', Number($event.target.value))"
-            class="budget-select"
-            :disabled="isPreparingPlan"
-          >
-            <option :value="8">8 GiB</option>
-            <option :value="32">32 GiB</option>
-            <option :value="128">128 GiB</option>
-          </select>
-        </label>
-
         <button
           v-if="draftItems.length > 0"
           type="button"
@@ -143,7 +147,7 @@ function itemStatusInfo(item) {
           :disabled="isPreparingPlan || draftCount === 0"
           @click="$emit('create-preview')"
         >
-          <span>{{ isPreparingPlan ? '正在核验内容...' : '生成回收计划' }}</span>
+          <span>{{ isPreparingPlan ? '正在核验...' : '生成回收计划' }}</span>
         </button>
       </div>
     </div>
@@ -321,31 +325,28 @@ function itemStatusInfo(item) {
   margin-left: auto;
 }
 
-.budget-box {
-  display: inline-flex;
+.budget-notice {
+  display: flex;
   align-items: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 8px;
-  border-radius: var(--radius-md);
-  background: #1f2937;
-  border: 1px solid #374151;
-  font-size: 11px;
-  color: #d1d5db;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-dialog);
 }
 
-.budget-select {
-  background: transparent;
-  border: none;
-  color: #f9fafb;
-  font-size: 11px;
-  outline: none;
-  cursor: pointer;
+.budget-notice p {
+  margin: 0;
+  font-size: 12px;
 }
 
-.budget-select option {
-  background: #111827;
-  color: #f9fafb;
+.budget-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
 }
 
 .bar-btn {

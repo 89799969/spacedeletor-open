@@ -4,6 +4,8 @@
  * lost cancel responses, and blocks older in-flight polls from overwriting newer cancel acknowledgments.
  */
 const TERMINAL_STATUSES = new Set(['COMPLETED', 'FAILED', 'CANCELLED', 'INTERRUPTED']);
+const PREVIEW_POLL_FAILURE_LIMIT = 3;
+const PREVIEW_POLL_TIMEOUT_MS = 3000;
 
 export class SpaceTaskRunner {
   constructor(api, { onStatus = () => {}, pollInterval = 250 } = {}) {
@@ -28,17 +30,18 @@ export class SpaceTaskRunner {
       if (TERMINAL_STATUSES.has(initial.status)) {
         return initial;
       }
-      return this.attachJob(jobId);
+      return this.attachJob(jobId, initial.operation);
     }
     return initial || { status: 'FAILED', error: { message: '无法启动任务' } };
   }
 
-  async attachJob(jobId) {
+  async attachJob(jobId, operation) {
     if (!jobId) {
       return { status: 'FAILED', error: { message: '缺少任务 ID' } };
     }
     this._stopped = false;
     this.activeJobId = jobId;
+    let consecutiveFailures = 0;
 
     const pollOnce = async () => {
       const targetId = this.activeJobId;
@@ -46,8 +49,24 @@ export class SpaceTaskRunner {
       const myPollSeq = ++this._pollSeq;
       const cancelSeqAtStart = this._cancelAckSeq;
 
-      const current = await this.api.getJob(targetId);
-      if (!current || this._stopped) return null;
+      let current;
+      try {
+        const options = operation === 'preview' ? { timeout: PREVIEW_POLL_TIMEOUT_MS } : undefined;
+        current = await this.api.getJob(targetId, options);
+        if (!current?.status) throw new Error('服务未返回任务状态');
+        consecutiveFailures = 0;
+      } catch {
+        if (this.activeJobId !== targetId || operation !== 'preview' || ++consecutiveFailures < PREVIEW_POLL_FAILURE_LIMIT) {
+          return null;
+        }
+        current = {
+          id: targetId,
+          operation,
+          status: 'UNKNOWN',
+          error: { message: '连续查询核验状态失败，请同步原任务状态。' },
+        };
+      }
+      if (this._stopped || this.activeJobId !== targetId) return null;
       if (current.job_id && !current.id) current.id = current.job_id;
 
       // Prevent an older in-flight non-terminal poll (e.g. RUNNING) from overwriting
@@ -61,7 +80,7 @@ export class SpaceTaskRunner {
 
       this.lastKnownJob = current;
       this.onStatus(current);
-      if (TERMINAL_STATUSES.has(current.status)) {
+      if (TERMINAL_STATUSES.has(current.status) || current.status === 'UNKNOWN') {
         this.activeJobId = null;
         this._stopped = true;
         return current;
@@ -69,29 +88,15 @@ export class SpaceTaskRunner {
       return null;
     };
 
-    try {
+    while (!this._stopped && this.activeJobId === jobId) {
       const done = await pollOnce();
       if (done) return done;
-    } catch {
-      // Transient read errors (404/503/network) do not fabricate terminal failure; keep polling.
-    }
-
-    while (!this._stopped && this.activeJobId) {
-      await new Promise(r => setTimeout(r, this.pollInterval));
-      if (this._stopped || !this.activeJobId) {
-        break;
-      }
-      try {
-        const done = await pollOnce();
-        if (done) return done;
-      } catch {
-        // Transient read errors (404/503/network) keep job attached and preserve uncertainty.
+      if (!this._stopped && this.activeJobId === jobId) {
+        await new Promise(r => setTimeout(r, this.pollInterval));
       }
     }
 
     const terminal = this.lastKnownJob ? { ...this.lastKnownJob } : { id: jobId, status: 'UNKNOWN' };
-    this.activeJobId = null;
-    this.onStatus(terminal);
     return terminal;
   }
 
@@ -103,6 +108,7 @@ export class SpaceTaskRunner {
 
     try {
       const res = await this.api.cancelJob(targetId);
+      if (this.activeJobId !== targetId) return this.lastKnownJob;
       const normalized = res ? { ...res } : { id: targetId, status: 'CANCELLING' };
       if (normalized.job_id && !normalized.id) normalized.id = normalized.job_id;
 
@@ -118,6 +124,7 @@ export class SpaceTaskRunner {
       // If status is CANCELLING (non-terminal), keep activeJobId & polling until terminal!
       return normalized;
     } catch (err) {
+      if (this.activeJobId !== targetId) return this.lastKnownJob;
       // Lost cancel response: cannot confirm remote stop, stop polling loop with UNKNOWN uncertainty.
       this._cancelAckSeq = this._pollSeq + 1;
       this._stopped = true;
